@@ -1,0 +1,20 @@
+[package]
+name = "hb_vault"
+version = "0.1.0"
+edition = "2021"
+description = "Heartbeat vault program: holds each Heartbeat coin's market-making funds; no withdraw instruction."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+solana-program = "=6.0.0"
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
