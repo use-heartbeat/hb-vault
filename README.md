@@ -5,7 +5,9 @@ Heartbeat coin. Every coin has its own vault: the PDA `["vault", mint]`, a Syste
 this program can sign for. The vault's part of the coin's pump.fun creator fees (7 500 bps for a coin launched into the
 program, 9 500 or 10 000 bps for a coin launched elsewhere; see Roles) is paid into it through the coin's pump-fees
 sharing config or, for a legacy coin, through `deposit_legacy` / `sweep_legacy`. The fees come in the coin's quote: SOL,
-or the token the coin is paired with (see "Coins paired with a pump coin").
+or the token the coin is paired with (see "Coins paired with a pump coin"). For a coin launched elsewhere the program
+itself sends the platform 20 % of the coin's total creator fees out of the vault (see "The platform's cut"). The coin's
+mint may be Token-2022 or SPL Token.
 
 ## Mainnet
 
@@ -33,7 +35,8 @@ The vault signs only in these places:
   instruction's 17 accounts at compiled positions, all pinned except pump's protocol fee recipient (pump checks it; a
   token account there must be of the quote mint); accounts after the 17 are accepted or refused by kind (see "When
   pump adds an account to an instruction");
-- a Token-2022 burn of its own coin from its own token account;
+- a burn of its own coin from its own token account, under the coin's token program (Token-2022, or SPL Token for a
+  coin made with pump's older create);
 - `wrap`: a System transfer of its lamports into its own wSOL account (coins on a SOL-quoted PumpSwap pool);
 - `fuel`, for a coin paired with a pump coin: a sale of a bounded amount of the vault's pair token in that token's
   canonical PumpSwap pool against SOL, into the vault's own lamports (see "Coins paired with a pump coin"). The vault
@@ -43,12 +46,21 @@ The vault signs only in these places:
   transaction;
 - `fund_signer`: a System transfer of its lamports to the coin's signing key, the address written in the coin's own
   record, within the limits in "The coin's signing key";
-- `migrate_venue`: the rent of its own wSOL account, when it holds its floor, that rent and one refund.
+- `fund_signer_token`, for a coin quoted in USDC or WBTC: a Token transfer of its quote token to the signing key's own
+  associated account of that token, within the limits in "The coin's signing key";
+- `migrate_venue`: the rent of its own wSOL account, when it holds its floor, that rent, one refund and what it owes
+  the platform;
+- `settle_cut`, for a coin launched elsewhere: a System transfer of its lamports above its floor, or a Token transfer of
+  its quote token, to the platform (`Global.burner` and its associated account of the coin's quote), of what it owes
+  under "The platform's cut".
 
 There is no withdraw instruction, and no instruction takes a destination address for the vault's money. The vault's
-lamports reach two kinds of address besides its own accounts and its market: the key that signed an instruction for
-the coin (the fee refund) and the coin's signing key (`fund_signer`). Value can also leave the vault through trades
-and, for a paired coin, through fuel sales. Keeper trades are bounded by the
+lamports reach three kinds of address besides its own accounts and its market: the key that signed an instruction for
+the coin (the fee refund), the coin's signing key (`fund_signer`) and, for a coin launched elsewhere, the platform
+(`settle_cut`). A USDC or WBTC coin's token reaches two addresses besides its market: the signing key's own associated
+account of that token (`fund_signer_token`) and, for a coin launched elsewhere, the platform's associated account of it
+(`settle_cut`); a paired coin's token, the platform's associated account of it the same way. Value can also leave the vault
+through trades and, for a paired coin, through fuel sales. Keeper trades are bounded by the
 rules below, which stop a single trade at a price far from the market and limit what a keeper key working with a
 counterparty inside one slot can take, but do not stop one working with a counterparty over two slots (see "Bounds on
 keeper trades").
@@ -264,12 +276,70 @@ signing key and to no other address:
 
 The limits are compiled; no setting changes them.
 
+**A coin quoted in USDC or WBTC.** Its vault gets its fees in the token and no lamports, so `fund_signer` refuses it and
+the fee refund finds nothing above its floor. `fund_signer_token` (tag 19), signed by the signing key itself or by the
+keeper, moves the coin's quote token from the vault's account to the signing key's own associated account of that
+token, and to no other account. The signing key sells it for SOL itself, outside this program. Limits, compiled per
+token:
+
+- after it the signing key holds at most 2 USDC, or 0.00004 WBTC (4 000 units), of the token;
+- per coin and UTC day at most three times that (6 USDC, 0.00012 WBTC);
+- between two namings of a signing key at most fifty times that (100 USDC, 0.002 WBTC);
+- at most one payment per coin per slot, `fund_signer`'s included;
+- not during a pause, and not once the fallback is open;
+- only a coin quoted in a token on one of Global's quote slots; a coin quoted in SOL or in a pump coin is refused (7138).
+
+It pays no fee refund and moves none of the vault's lamports. It uses the same record as `fund_signer` (Coin bytes
+968-1007), counted in units of the token; no coin can use both.
+
 **If a key is stolen.** A coin's stolen signing key can do on that coin what a stolen keeper key can do on every coin
 (see "Bounds on keeper trades"), take the SOL the key holds, and make that coin's vault pay the key up to the daily
-limit above. The keeper or config_admin clears it with one instruction. A stolen keeper key, or a stolen config_admin
-key, can name a key of the thief's own as any coin's signing key; each vault then pays that key its fee refunds and up
-to the daily limit above. Heartbeat's server derives every coin's signing key from the keeper's key, so a stolen
-keeper key also holds every signing key and the SOL in them.
+limit above (for a coin quoted in USDC or WBTC: up to 6 USDC or 0.00012 WBTC a UTC day, and 100 USDC or 0.002 WBTC
+between two namings). The keeper or config_admin clears it with one instruction. A stolen keeper key, or a stolen
+config_admin key, can name a key of the thief's own as any coin's signing key; each vault then pays that key its fee
+refunds and up to the daily limit above. Heartbeat's server derives every coin's signing key from the keeper's key, so
+a stolen keeper key also holds every signing key and the SOL and tokens in them.
+
+## The platform's cut
+
+A coin launched elsewhere gives its vault 9 500 bps of its creator fees (the creator keeps 500) or 10 000 bps. On the
+site a coin's sharing config pays the platform its 2 000 bps directly; here pump pays the vault instead, so the program
+pays the platform out of the vault: 20 % of the coin's total creator fees, the same share. It is armed when the coin is
+registered (`register_coin`), or by `arm_cut` (config_admin) for such a coin registered before this version.
+
+**What is counted.** The program measures the vault's value V: a SOL coin's lamports plus its wSOL, a token coin's quote
+token. V only goes down inside this program (the vault signs nowhere else, and its token accounts have no delegate or
+close authority), so whatever V gained between two of the program's instructions came from outside: pump's
+distribution (whoever sends it), a plain transfer of SOL or of the quote token, fees that sat in the vault before the
+coin was registered. Each instruction that sees all of V counts that gain when it starts and records V when it ends;
+instructions that see only the lamports of a SOL coin record their own spend. What an instruction moves itself (trade
+proceeds, refunds, rent, wraps, signer funds, fuel, the payment to the platform) is never counted. Lamports sent to a
+token coin's vault, and coin tokens sent to any vault, are not V and are not counted.
+
+**What is owed.** `floor(cut_in x num / den) - paid`: cut_in is everything counted, num is 2 000 minus the platform's
+own share in the sharing config (0 to 500), den the vault's share (9 500 or 10 000). One floor over the coin's life:
+after a payment the platform has exactly floor(cut_in x num / den). With the 9 500 form and the platform holding no
+share, it gets 2 000 / 9 500 of what reaches the vault, which is 20 % of the total; the vault keeps 75 %.
+
+**Paying it.** `settle_cut` (tag 20, anyone): a SOL coin pays from its lamports above its floor first, then from its
+wSOL; a token coin pays in its token. The destination is fixed: `Global.burner` and its associated account of the
+coin's quote. A payment that cannot be made (nothing above the floor, the platform's account missing, frozen or
+requiring a memo, an account passed read-only) is skipped, never an error, and while a pause runs settle_cut does
+nothing. What is not paid stays owed and held: while anything is owed, a trade that lowers what settle_cut could pay,
+fuel, `fund_signer` and `fund_signer_token` are refused when they would leave less than that (7140), and a fee refund
+that would is skipped.
+
+**Coins registered before.** A 9 500 / 10 000 coin registered by an earlier version trades uncut until config_admin
+sends `arm_cut`, which counts what the vault holds above its floor less what the coin's sales brought, and from then on
+as above.
+
+**Legacy exact mode.** A keyed wallet that holds 9 500 bps (or another share from 5 000 to 10 000) can be moved with
+`register_legacy` and the wallet's share as a third argument: each `sweep_legacy` / `deposit_legacy` then pays the
+platform floor((cut_in + amount) x num / den) - paid of it, so the platform gets exactly 20 % of the total.
+
+Events: `hbC0` (armed; 40 bytes: cut_in, pre, seen, slot, num, den, mode, flags) and `hbC1` (a settle with something
+owed; 64 bytes: owed, paid in lamports, paid in the token, cut_in, paid, V after, slot, payments, mode). The record is
+in Coin bytes 1008-1063 (`src/state.rs`, CoinCut).
 
 ## Coins paired with a pump coin
 
@@ -287,10 +357,14 @@ A coin whose pump.fun curve is quoted in another pump coin (such as BEAT or LAST
 - the pair's canonical PumpSwap pool against WSOL (the address only pump's migration of a SOL-quoted curve creates)
   and its two token accounts are passed among the accounts after the shareholders, the pool is not mayhem or cashback,
   and its price is positive;
-- the coin's curve has a quote-chain depth of 1 and initial virtual quote reserves above 0; on a curve that has not
-  completed, virtual quote reserves equal initial plus real quote reserves exactly (a moved pump field is refused);
-- those initial reserves (pump sets them to the value of 30 SOL in the pair when the coin is created; stored as the
-  coin's `quote_scale`) lie within a factor of 10 of 30 SOL at the pool's price now.
+- the coin's curve has a quote-chain depth of 0 or 1 and initial virtual quote reserves above 0; on a curve that has
+  not completed, virtual quote reserves equal initial plus real quote reserves exactly (a moved pump field is refused).
+  Depth 1: pump set those reserves to the value of 30 SOL in the pair when the coin was created. Depth 0: the pair is
+  on pump's own list (QuoteControl) and pump's admin set the reserves for it;
+- those initial reserves (stored as the coin's `quote_scale`) lie within a factor of 10 of 30 SOL at the pool's price
+  now. When they do not (a coin registered long after its creation, the pair's price having moved), the registration is
+  refused, unless the keeper or config_admin signs it: then `quote_scale` is stored clamped to the edge of that range.
+  A stranger who pushed an illiquid pair's price inside the registration's own transaction therefore cannot set it.
 
 USDC and WBTC keep the Global slots (above); a quote that is neither on a slot nor passes this rule is refused.
 
@@ -357,6 +431,7 @@ effect 48 hours after it is written.
 
 ### config_admin
 
+Signs `arm_cut` (arms the cut of a coin registered at 9 500 / 10 000 before this version; see "The platform's cut").
 Signs `set_global`, inside bounds compiled into the program:
 
 - set or clear the keeper (a key other than config_admin, the upgrade authority, burner and infra); this also ends
@@ -391,6 +466,8 @@ give the keeper's powers to a key it controls.
   (see "Coins paired with a pump coin").
 - `set_coin_signer`: names or clears a coin's signing key.
 - `fund_signer`: makes a vault pay its coin's signing key, within that instruction's limits.
+- `fund_signer_token`: makes the vault of a coin quoted in USDC or WBTC pay its coin's signing key in that token, within
+  that instruction's limits.
 - Receives the fee refund of the transactions it signs, when its account stays rent-exempt after it. A keeper that
   holds no SOL and only co-signs receives none.
 
@@ -415,14 +492,15 @@ authority.
 
 - burner is the platform shareholder: a coin launched into the program must have exactly three shareholders in its
   pump-fees sharing config, the vault (7 500 bps), burner (2 000 bps) and one creator address (500 bps). pump-fees pays
-  burner's share directly.
+  burner's share directly. For a coin launched elsewhere burner receives the program's cut (`settle_cut`).
 - For a legacy coin (one whose fee share is locked to an older keyed wallet), `deposit_legacy` and `sweep_legacy` pay
   the stored platform part (at most 2 000 bps) to burner, the infra part (at most 500 bps) to infra and the rest to the
   coin's vault.
 
 ### Anyone
 
-- `register_coin`: registers a coin. Its mint is Token-2022; its quote is SOL, a mint in one of Global's three quote
+- `register_coin`: registers a coin. Its mint is Token-2022 or SPL Token (an SPL mint with no mint and no freeze
+  authority), and the token program passed is the mint's owner; its quote is SOL, a mint in one of Global's three quote
   slots (bytes 170, 202 and 234, filled by config_admin as above; on 15 December 2026 all three were empty), or a pump
   coin that passes the pair rule (see "Coins paired with a pump coin"); its pump.fun bonding curve names the mint's pump-fees sharing config as creator
   (mayhem and cashback curves are refused); the sharing config is active and its admin revoked; its shareholders are
@@ -432,6 +510,7 @@ authority.
   (cases pump-fees cannot pay). The payer funds the Coin account, the vault's token account(s) and the vault's floor;
   in a launch through hrtbt.fun the payer is the coin's signing key.
   The curve's spot at registration is recorded as the coin's first price (R3's reference from the next slot).
+- `settle_cut`: pays the platform what a coin launched elsewhere owes it (see "The platform's cut").
 - `migrate_venue`: after the curve completes, pins the coin's canonical PumpSwap pool and its token accounts, and
   records the pool's spot as the coin's latest price (R3's reference from the next slot). A SOL coin's vault pays the
   rent of its own wSOL account when it is passed writable and holds its floor, that rent and one refund; otherwise the
@@ -457,7 +536,7 @@ authority.
 | Account | Seeds | Size |
 |---|---|---|
 | Global | `["global"]` | 1 024 bytes (the keeper rules at 626-721, the signing keys' epoch at 722-725) |
-| Coin | `["coin", mint]` | 1 152 bytes (the keeper rules' state at 529-622, the pair fields at 856-919, the signing key's record at 920-1007) |
+| Coin | `["coin", mint]` | 1 152 bytes (the keeper rules' state at 529-622, the pair fields at 856-919, the signing key's record at 920-1007, the platform's cut at 1008-1063) |
 | Vault | `["vault", mint]` | System-owned, no data |
 | Legacy marker | `["legacy", wallet]` | 96 bytes |
 
@@ -479,9 +558,16 @@ solana-verify build --library-name hb_vault --arch v3 \
 solana-verify get-executable-hash target/deploy/hb_vault.so
 ```
 
-For the code in this repository the build gives a 296 440-byte `target/deploy/hb_vault.so` (sha256
+**This version, deployed since 17 December 2026 (slot 482 769 513).** The build above gives a 344 544-byte
+`target/deploy/hb_vault.so`, sha256 `aa54789d977495aaf10903cc098bd54bfec49788667e6314ef2261312b5f7cac`, executable hash
+`995c97a13f2540e0f4111218144358c9cf8fa24ae82770eb1c35db520dac3d9e` (built twice from clean copies, the same bytes). It
+adds to the earlier version: `fund_signer_token` (USDC / WBTC coins), the platform's cut (`settle_cut`, `arm_cut`,
+legacy exact mode), depth-0 pairs, the clamp for registrations the keeper or config_admin signs, and SPL-Token coins.
+Every coin registered by the earlier version keeps its bytes and its behaviour.
+
+For the code of the earlier version the build gives a 296 440-byte `target/deploy/hb_vault.so` (sha256
 `81e65baae0507d2f146582841be4fb9f8076c7e181c75cc133507818b87314a9`) with executable hash
-`c9a68878a302c6e83a5d997413065ba37852d859f8882346c1bf891ea9ebfc9c`. This version is the deployed program since 17 December
+`c9a68878a302c6e83a5d997413065ba37852d859f8882346c1bf891ea9ebfc9c`. That version was the deployed program from 17 December
 2026 (slot 482 628 878).
 
 ## Verify

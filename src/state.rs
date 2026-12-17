@@ -279,6 +279,117 @@ impl CoinSigner {
         w.u64(self.signer_fund_day_sum);
     }
 }
+/// The platform's cut (17.12.2026, UPGRADE_ALL_COINS.md section 2): Coin bytes 1008..1064 (COIN_CUT_OFFSET), appended in
+/// bytes that were reserved and zero on every coin registered before it (zero = mode 0 = no cut). A record of its own,
+/// like CoinSigner: Coin::load does not read it and Coin::store does not write it.
+/// - mode 1 (CUT_VAULT): a coin launched elsewhere whose sharing config gives its vault 9 500 or 10 000 bps
+///   (register_coin arms it; arm_cut, tag 21, arms one registered before the upgrade). The program counts what reached
+///   the vault from outside the program (its value V between hb_vault instructions: lamports + wSOL for a SOL coin, the
+///   quote token for a token coin) in `cut_in` and owes Global.burner floor(cut_in x num / den) - paid (settle_cut,
+///   tag 20, pays it).
+/// - mode 2 (CUT_LEGACY): a legacy coin registered in exact mode (register_legacy with wallet_share_bps): every lamport
+///   sweep_legacy / deposit_legacy moves counts into `cut_in`, and the platform's part of each is
+///   floor(cut_in x num / den) - paid.
+/// u64 is enough: a pump coin has at most 10^15 units, lamports fit 1.8 x 10^19. Products are taken in u128.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoinCut {
+    /// 1008: 0 none, 1 vault inflow, 2 legacy exact
+    pub mode: u8,
+    /// 1009: bit 0 = armed by arm_cut (a record)
+    pub flags: u8,
+    /// 1010: 2 000 minus the burner's own share in the sharing config
+    pub num: u16,
+    /// 1012: the vault's share (mode 1) or the legacy wallet's share (mode 2); 1014..1016 reserved, zero
+    pub den: u16,
+    /// 1016: mode 1, the vault's value V as the record last accounted for it
+    pub seen: u64,
+    /// 1024: everything counted as fees, in quote units (lamports for a SOL coin)
+    pub cut_in: u64,
+    /// 1032: everything paid to the platform
+    pub paid: u64,
+    /// 1040: of cut_in, what was counted when the coin was armed (a record)
+    pub pre: u64,
+    /// 1048: the slot of the last payment (a record)
+    pub last_slot: u64,
+    /// 1056: the number of payments (a record); 1060..1064 reserved, zero
+    pub settles: u32,
+}
+pub const COIN_CUT_OFFSET: usize = 1008;
+pub const COIN_CUT_LEN: usize = 56;
+pub const CUT_NONE: u8 = 0;
+pub const CUT_VAULT: u8 = 1;
+pub const CUT_LEGACY: u8 = 2;
+/// CoinCut.flags bit 0: armed by arm_cut (a coin registered at 9 500 / 10 000 before the upgrade)
+pub const CUT_FLAG_ARMED_LATE: u8 = 1;
+impl CoinCut {
+    /// `d`: the whole data of a Coin account the caller has loaded (owner, PDA and discriminator checked).
+    pub fn load(d: &[u8]) -> Result<CoinCut, ProgramError> {
+        let mut r = R::new(d.get(COIN_CUT_OFFSET..COIN_CUT_OFFSET + COIN_CUT_LEN).ok_or(HbError::BadAccountData)?);
+        let (mode, flags, num, den) = (r.u8()?, r.u8()?, r.u16()?, r.u16()?);
+        r.take(2)?; // reserved
+        Ok(CoinCut {
+            mode, flags, num, den,
+            seen: r.u64()?, cut_in: r.u64()?, paid: r.u64()?, pre: r.u64()?, last_slot: r.u64()?, settles: r.u32()?,
+        })
+    }
+    /// The record's mode byte alone (Coin byte 1008), 0 when the account is shorter.
+    pub fn mode_of(d: &[u8]) -> u8 {
+        d.get(COIN_CUT_OFFSET).copied().unwrap_or(0)
+    }
+    pub fn store(&self, d: &mut [u8]) {
+        let mut w = W::new(&mut d[COIN_CUT_OFFSET..COIN_CUT_OFFSET + COIN_CUT_LEN]);
+        w.u8(self.mode);
+        w.u8(self.flags);
+        w.u16(self.num);
+        w.u16(self.den);
+        w.bytes(&[0u8; 2]);
+        for v in [self.seen, self.cut_in, self.paid, self.pre, self.last_slot] { w.u64(v); }
+        w.u32(self.settles);
+        w.bytes(&[0u8; 4]);
+    }
+    /// What the platform is owed now: floor(cut_in x num / den) - paid (one floor over the coin's whole life).
+    pub fn owed(&self) -> u64 {
+        Self::due(self.cut_in, self.num, self.den).saturating_sub(self.paid)
+    }
+    /// floor(x x num / den), 0 when den is 0
+    pub fn due(x: u64, num: u16, den: u16) -> u64 {
+        if den == 0 {
+            return 0;
+        }
+        (x as u128 * num as u128 / den as u128).min(u64::MAX as u128) as u64
+    }
+    /// open (an instruction that sees the whole V, at its start): what V gained since the record last accounted for it
+    /// came from outside the program and is counted.
+    pub fn open(&mut self, v: u64) {
+        if v > self.seen {
+            self.cut_in = self.cut_in.saturating_add(v - self.seen);
+        }
+        self.seen = v;
+    }
+    /// close (at the end of such an instruction, after its own moves): V as it leaves it.
+    pub fn close(&mut self, v: u64) {
+        self.seen = v;
+    }
+    /// spend (an instruction of a SOL coin that sees and moves only lamports, by `x` out of the vault). The pending
+    /// outside inflow, V - seen, is kept: seen goes down by x. When x is more than seen, the excess can only be outside
+    /// inflow the instruction itself spent: it is counted now and seen is 0 (design check 17.12, must-fix 1: the total
+    /// counted stays exactly V before - seen).
+    pub fn spend(&mut self, x: u64) {
+        if x <= self.seen {
+            self.seen -= x;
+        } else {
+            self.cut_in = self.cut_in.saturating_add(x - self.seen);
+            self.seen = 0;
+        }
+    }
+    /// What is owed after spend(x), without changing the record.
+    pub fn owed_if_spent(&self, x: u64) -> u64 {
+        let mut k = *self;
+        k.spend(x);
+        k.owed()
+    }
+}
+
 pub const WINDOW_N: usize = crate::ids::abs::WINDOW_BUCKETS;
 
 // ---------- a tiny explicit reader / writer ----------
@@ -439,12 +550,15 @@ impl Coin {
 /// poke_count 445, last_seen_rq 449, last_seen_rb 457, ema 465, ref_last 481, ref_prev1 497, ref_prev2 513,
 /// policy 529, legacy 729, legacy bps 730 / 732, legacy_wallet 734, win_index 766, win_fb 774..830, vault_share_bps 830 (u16),
 /// fee refund: last_refund_slot 832, total_fee_refunded 840, fee_refunds 848;
-/// paired coins: quote_scale 856, quote_kind 864, quote_depth 865, reserved 866..872, fuels 872, total_fuel_quote 880,
-/// total_fuel_lamports 888, last_fuel_slot 896, fuel_ref_q64 904 (u128);
+/// paired coins: quote_scale 856, quote_kind 864, quote_depth 865, reserved 866..872 (zero; the coin's base token
+/// program is read from its mint's owner at every use, never stored: design check 17.12 must-fix 5), fuels 872,
+/// total_fuel_quote 880, total_fuel_lamports 888, last_fuel_slot 896, fuel_ref_q64 904 (u128);
 /// the coin's signer: signer 920, signer_epoch 952 (u32), signer_gen 956 (u16), reserved 958..960, signer_set_slot 960,
 /// signer_funded_gen 968, signer_funded_total 976, last_signer_fund_slot 984, signer_fund_day 992 (u32), signer_funds
-/// 996 (u32), signer_fund_day_sum 1000 (the CoinSigner record, 920..1008); 1008 bytes used. Bytes 1008..1152 are
-/// reserved, zero, never read or written.
+/// 996 (u32), signer_fund_day_sum 1000 (the CoinSigner record, 920..1008);
+/// the platform's cut (17.12.2026): mode 1008 (u8), flags 1009 (u8), num 1010 (u16), den 1012 (u16), reserved
+/// 1014..1016, seen 1016, cut_in 1024, paid 1032, pre 1040, last_slot 1048, settles 1056 (u32), reserved 1060..1064 (the
+/// CoinCut record, 1008..1064); 1064 bytes used. Bytes 1064..1152 are reserved, zero, never read or written.
 /// Global: fee_refund_lamports at 618, the keeper rules 626..722, signer_epoch 722 (u32); 726 bytes used.
 /// coin_bytes_used: what Coin::load reads and Coin::store writes (0..920); the signer record follows it.
 pub const fn coin_bytes_used() -> usize { 8 + 5 + 9 * 32 + 8 + 8 + 32 + 12 * 8 + 4 + 8 + 8 + 4 * 16 + POLICY_LEN + 5 + 32 + 8 + WINDOW_N * 8 + 2 + 3 * 8 + 8 + 2 + 6 + 4 * 8 + 16 }
@@ -452,6 +566,9 @@ pub const fn global_bytes_used() -> usize { 8 + 2 + 4 * 32 + 4 * 8 + MAX_QUOTES 
 const _: () = assert!(coin_bytes_used() == 920 && global_bytes_used() == 726);
 const _: () = assert!(COIN_SIGNER_OFFSET == coin_bytes_used() && COIN_SIGNER_OFFSET + COIN_SIGNER_LEN == 1008 && 1008 <= COIN_LEN);
 const _: () = assert!(32 + 4 + 2 + 2 + 4 * 8 + 4 + 4 + 8 == COIN_SIGNER_LEN);
+const _: () = assert!(COIN_SIGNER_OFFSET + COIN_SIGNER_LEN == COIN_CUT_OFFSET && COIN_CUT_OFFSET == 1008);
+const _: () = assert!(COIN_CUT_OFFSET + COIN_CUT_LEN <= COIN_LEN && COIN_CUT_OFFSET + COIN_CUT_LEN == 1064);
+const _: () = assert!(1 + 1 + 2 + 2 + 2 + 5 * 8 + 4 + 4 == COIN_CUT_LEN);
 const _: () = assert!(coin_bytes_used() <= COIN_LEN);
 const _: () = assert!(global_bytes_used() <= GLOBAL_LEN);
 

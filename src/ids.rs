@@ -242,6 +242,11 @@ pub mod abs {
     /// legacy coins (fee share locked to an old keyed wallet): the most a stored split can send to the platform / infra
     pub const MAX_LEGACY_PLATFORM_BPS: u16 = 2_000;
     pub const MAX_LEGACY_INFRA_BPS: u16 = 500;
+    /// legacy exact mode (register_legacy's third argument, 17.12.2026): the wallet's share in the sharing config lies
+    /// in this range, so the platform's part of a sweep (at most 2 000 / 5 000 of it, plus one unit) and infra's (at
+    /// most 5 %) never exceed what is swept
+    pub const MIN_LEGACY_EXACT_SHARE_BPS: u16 = 5_000;
+    pub const MAX_LEGACY_EXACT_SHARE_BPS: u16 = 10_000;
     // ---- the reference price (poke EMA and the median of three samples). It feeds the fallback's band only; no
     // keeper trade reads it.
     /// A fallback buy needs at least this many samples (pokes) since the reference was last seeded (register_coin,
@@ -338,9 +343,28 @@ pub mod abs {
         /// watcher that failed; an honest signer does not reach it in years.
         pub const GEN_FLOATS: u64 = 50;
     }
+    /// fund_signer_token (tag 19, 17.12): a coin quoted in a Global-slot token (USDC / WBTC) gets no lamports, so its
+    /// vault pays its signer in that token, and the signer sells it for SOL itself. Compiled per quote mint, as
+    /// fallback_min_trade: the most the signer may hold of the token right after a payment (about 2 US dollars on
+    /// 17.12.2026: 2 USDC; 4 000 units = 0.00004 WBTC, 1.81 dollars at 45 146), DAY_HOLDS of that per coin and UTC day,
+    /// GEN_HOLDS between two namings. No setting changes them.
+    pub mod signer_token {
+        pub const DAY_HOLDS: u64 = 3;
+        pub const GEN_HOLDS: u64 = 50;
+        pub fn hold(mint: &solana_program::pubkey::Pubkey) -> Option<u64> {
+            if *mint == super::super::USDC {
+                Some(2_000_000)
+            } else if *mint == super::super::WBTC {
+                Some(4_000)
+            } else {
+                None
+            }
+        }
+    }
 }
 const _: () = assert!(abs::fuel::MAX_LAMPORTS == 25_200_000);
 const _: () = assert!(abs::signer::DAY_FLOATS >= 1 && abs::signer::GEN_FLOATS >= abs::signer::DAY_FLOATS);
+const _: () = assert!(abs::signer_token::DAY_HOLDS >= 1 && abs::signer_token::GEN_HOLDS >= abs::signer_token::DAY_HOLDS);
 // every interval of WINDOW_SLOTS slots touches at most WINDOW_BUCKETS consecutive buckets
 const _: () = assert!(abs::WINDOW_BUCKET_SLOTS * (abs::WINDOW_BUCKETS as u64 - 1) >= abs::WINDOW_SLOTS);
 // the fallback's median is of exactly three samples

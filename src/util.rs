@@ -176,6 +176,21 @@ pub fn token_burn<'a>(token_program: &AccountInfo<'a>, account: &AccountInfo<'a>
     invoke_signed(&ix, &[account.clone(), mint.clone(), authority.clone(), token_program.clone()], &[seeds])
 }
 
+/// Token `transfer_checked` (instruction 12) of `amount` from `source` to `destination`, signed by the owner `authority`
+/// (the vault): fund_signer_token.
+#[allow(clippy::too_many_arguments)]
+pub fn token_transfer_checked<'a>(
+    token_program: &AccountInfo<'a>, source: &AccountInfo<'a>, mint: &AccountInfo<'a>, destination: &AccountInfo<'a>, authority: &AccountInfo<'a>,
+    amount: u64, decimals: u8, seeds: &[&[u8]],
+) -> ProgramResult {
+    let mut data = vec![12];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(decimals);
+    let ix = Instruction { program_id: *token_program.key,
+        accounts: vec![AccountMeta::new(*source.key, false), AccountMeta::new_readonly(*mint.key, false), AccountMeta::new(*destination.key, false), AccountMeta::new_readonly(*authority.key, true)], data };
+    invoke_signed(&ix, &[source.clone(), mint.clone(), destination.clone(), authority.clone(), token_program.clone()], &[seeds])
+}
+
 /// SPL Token `sync_native` (instruction 17).
 pub fn sync_native<'a>(token_program: &AccountInfo<'a>, account: &AccountInfo<'a>) -> ProgramResult {
     let ix = Instruction { program_id: *token_program.key, accounts: vec![AccountMeta::new(*account.key, false)], data: vec![17] };

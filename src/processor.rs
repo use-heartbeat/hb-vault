@@ -12,6 +12,21 @@
 //!                     clearing always lands, also during a pause)
 //!  18 fund_signer     (keeper or the coin's live signer: the vault pays its own coin's signer a bounded amount of SOL
 //!                     for network fees)
+//!  19 fund_signer_token (17.12; keeper or the coin's live signer, a coin quoted in USDC / WBTC only: the vault pays its
+//!                     own coin's signer a bounded amount of its quote token, which the signer sells for SOL itself)
+//!  20 settle_cut      (17.12 evening; anyone: an armed coin's vault pays Global.burner what it owes, floor(cut_in x
+//!                     num / den) - paid; never fails on a payment condition)
+//!  21 arm_cut         (17.12 evening; config_admin: arms a 9 500 / 10 000 coin registered before the cut existed)
+//! The platform's cut (17.12 evening, UPGRADE_ALL_COINS.md section 2): a coin launched elsewhere whose sharing config
+//! gives its vault 9 500 or 10 000 bps is armed at register_coin (CoinCut mode 1, Coin 1008..1064). Every instruction that
+//! sees the vault's whole value V (lamports + wSOL for a SOL coin, the quote token for a token coin) counts what V
+//! gained since the record last accounted for it (open), and after its own moves records V (close); instructions that
+//! see only lamports of a SOL coin record their own lamport spend (CoinCut::spend). So whatever reached the vault from
+//! outside the program (pump's distribution by anyone, a plain transfer, fees sent before registration) is counted once
+//! and what an instruction itself moves (proceeds, refunds, rent, wraps, payments) never is. While something is owed, a
+//! spend that would leave less than it payable is refused (7140) and a fee refund that would is skipped ("cut").
+//! SPL-Token coins (17.12 evening): the coin's base token program is its mint's owner (SPL Token or Token-2022), read at
+//! every use (register account 11, trade account 9, burn account 6 must be it); nothing about it is stored.
 //! Who pays (16.12.2026): no instruction needs the keeper's lamports. register_coin takes any payer (the coin's own
 //! signer, funded by the launcher's deposit, pays it and is named in the same transaction with the keeper co-signing
 //! as the authority of tag 17 only); the keeper may hold 0 lamports and co-sign: a refund aimed at an account that
@@ -38,7 +53,8 @@
 //! transaction), only at the end of a keeper trade, burn, wrap, migrate_venue, sweep_legacy, fuel, fund_signer or due
 //! keeper_touch of that coin, and not below the vault's floor (fee_refund). When a condition is not met the refund is skipped; it is not
 //! an error. And fund_signer: a System transfer to Coin.signer (the coin's own signer, nothing else), within the caps of
-//! abs::signer, never below the vault's floor.
+//! abs::signer, never below the vault's floor. And fund_signer_token (a USDC / WBTC coin only): a Token transfer of the
+//! coin's quote to Coin.signer's own associated account of it (nothing else), within the caps of abs::signer_token.
 use crate::{
     error::HbError,
     ids::{self, abs, *},
@@ -83,6 +99,9 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         16 => fuel(program_id, accounts, args),
         17 => set_coin_signer(program_id, accounts, args),
         18 => fund_signer(program_id, accounts, args),
+        19 => fund_signer_token(program_id, accounts, args),
+        20 => settle_cut(program_id, accounts, args),
+        21 => arm_cut(program_id, accounts, args),
         _ => Err(HbError::InvalidInstruction.into()),
     }
 }
@@ -366,9 +385,9 @@ fn poke_alone(program_id: &Pubkey, ixs: &AccountInfo) -> ProgramResult {
 }
 
 /// The tags whose handler may pay the fee refund: trade, burn, wrap, migrate_venue, sweep_legacy, keeper_touch, fuel,
-/// fund_signer. Each names its Coin as account 2. set_coin_signer (17) moves no money and is not one of them: it
-/// neither pays nor blocks a refund in its transaction.
-const REFUND_TAGS: [u8; 8] = [3, 4, 5, 6, 12, 15, 16, 18];
+/// fund_signer, settle_cut. Each names its Coin as account 2. set_coin_signer (17) moves no money and is not one of them:
+/// it neither pays nor blocks a refund in its transaction; nor does arm_cut (21).
+const REFUND_TAGS: [u8; 9] = [3, 4, 5, 6, 12, 15, 16, 18, 20];
 
 /// The instructions sysvar when it is passed as the LAST account of the instruction (the
 /// optional trailing account of every instruction that may pay the fee refund). Checked by key: no other account can
@@ -601,14 +620,15 @@ fn entry_positions_compiled(e: &AllowEntry) -> bool {
 /// Inside those positions: no pump / PumpSwap-owned account except the pinned market, the venue's global and the
 /// vault's volume accumulator; no token account outside the slots that take one (the two pinned base accounts; the two
 /// pinned quote accounts and pump's fee recipient, quote mint only). Accounts appended after them: check_appended.
-fn check_pump_accounts(c: &Coin, vault: &Pubkey, rest: &[AccountInfo]) -> ProgramResult {
+/// `base_program`: the coin's own token program (its mint's owner, checked by the caller: SPL Token or Token-2022).
+fn check_pump_accounts(c: &Coin, vault: &Pubkey, base_program: &Pubkey, rest: &[AccountInfo]) -> ProgramResult {
     let (market, market_base, market_quote) = if c.venue == 0 {
-        (c.curve, ata_address(&c.curve, &c.mint, &TOKEN_2022).0, ata_address(&c.curve, &c.quote_mint, &c.quote_program).0)
+        (c.curve, ata_address(&c.curve, &c.mint, base_program).0, ata_address(&c.curve, &c.quote_mint, &c.quote_program).0)
     } else {
         (c.pool, c.pool_base, c.pool_quote)
     };
     let k = PumpKeys {
-        venue: c.venue, mint: c.mint, base_program: TOKEN_2022, quote_mint: c.quote_mint, quote_program: c.quote_program,
+        venue: c.venue, mint: c.mint, base_program: *base_program, quote_mint: c.quote_mint, quote_program: c.quote_program,
         user_base: c.vault_base, user_quote: c.vault_quote, market, market_base, market_quote,
     };
     check_pump_keys(&k, vault, rest)
@@ -1009,9 +1029,12 @@ fn set_config_admin(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) 
 /// Such a shareholder must be payable by pump's distribution (check_payable), so a coin whose vault could not be
 /// paid is not registered. The curve's spot is recorded as the coin's first observation for the keeper rules
 /// (rules::seed: R3's reference from the next slot on).
+/// 17.12 evening: SPL-Token coins (account 11 = the mint's owner); depth-0 pairs; an outside coin (9 500 / 10 000) is
+/// armed for the cut (register_inner). The pair rule's clamp applies only when Global.keeper or config_admin signs among
+/// the accounts (check_pair).
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
 fn register_coin(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
-    register_inner(program_id, accounts, None)
+    register_inner(program_id, accounts, None, false)
 }
 
 /// pump-fees' distribute_creator_fees pays every shareholder in one instruction and fails for
@@ -1120,18 +1143,28 @@ fn read_pair_pool<'a>(pair: &Pubkey, pool: &AccountInfo, base: &AccountInfo<'a>,
 
 /// The pair rule of register_inner (a curve quoted in a token on no Global slot): the pair's mint (check_pair_mint,
 /// 7114); its canonical pool against WSOL and the pool's two token accounts among `extra` (the accounts from 14 on,
-/// found by key; 7115); the coin's curve: at least PAIR_MIN_LEN bytes, depth 1, initial virtual quote reserves > 0
+/// found by key; 7115); the coin's curve: at least PAIR_MIN_LEN bytes, depth 0 or 1, initial virtual quote reserves > 0
 /// and, on a curve that is not complete, virtual quote == initial + real quote exactly (7116); the initial reserves
-/// within QUOTE_SCALE_BAND of 30 SOL at the pool's spot (7123). Returns quote_kind 1, the depth, quote_scale and the
-/// first fuel reference, max(the pool's spot, the create price 30 SOL / quote_scale).
-fn check_pair(quote_mint: &AccountInfo, quote_prog: &Pubkey, curve: &AccountInfo, extra: &[AccountInfo]) -> Result<PairTerms, ProgramError> {
+/// within QUOTE_SCALE_BAND of 30 SOL at the pool's spot, or, when `trusted` (Global.keeper or config_admin signed the
+/// registration), clamped into that band (else 7123). Returns quote_kind 1, the depth, quote_scale and the first fuel
+/// reference, max(the pool's spot, the create price 30 SOL / quote_scale).
+/// Depth 0 (17.12 evening): a curve quoted in a mint of pump's QuoteControl list; pump's admin set its initial virtual
+/// quote reserves for that mint instead of reading the pair's price at create. What the program needs of quote_scale
+/// (the value of 30 SOL in the pair, within QUOTE_SCALE_BAND) is what the band check proves for either depth; depth 2
+/// and more stays refused (such a pair has no canonical pool against WSOL).
+/// The clamp (17.12 evening, design check must-fix 4): register_coin is permissionless and the pool's spot is read
+/// inside the registrant's own transaction, so a stranger who pushed an illiquid pair's spot could store any value the
+/// clamp reaches. Only the heart (the keeper co-signs its setup; config_admin signs register_legacy) may register a coin
+/// whose initial reserves left the band since its create (a Way 2 coin registered late); anyone else is refused 7123
+/// as before, and a value inside the band is stored as read, by anyone.
+fn check_pair(quote_mint: &AccountInfo, quote_prog: &Pubkey, curve: &AccountInfo, extra: &[AccountInfo], trusted: bool) -> Result<PairTerms, ProgramError> {
     check_pair_mint(quote_mint, quote_prog)?;
     let (depth, scale) = {
         let cd = curve.try_borrow_data()?;
         use crate::ids::curve_layout as C;
         require!(cd.len() >= C::PAIR_MIN_LEN, HbError::QuoteScaleUnreadable);
         let (depth, init) = (cd[C::DEPTH], u64_at(&cd, C::INITIAL_VIRTUAL_QUOTE_RESERVES)?);
-        require!(depth == 1 && init > 0, HbError::QuoteScaleUnreadable);
+        require!(depth <= 1 && init > 0, HbError::QuoteScaleUnreadable);
         if cd[C::COMPLETE] == 0 {
             let (vq, rq) = (u64_at(&cd, C::VIRTUAL_QUOTE_RESERVES)?, u64_at(&cd, C::REAL_QUOTE_RESERVES)?);
             require!(init.checked_add(rq) == Some(vq), HbError::QuoteScaleUnreadable);
@@ -1151,7 +1184,17 @@ fn check_pair(quote_mint: &AccountInfo, quote_prog: &Pubkey, curve: &AccountInfo
     // 30 SOL at the pool's spot, in pair units: 30e9 x rb / rq. quote_scale within QUOTE_SCALE_BAND of it, either way
     let at_spot = abs::QUOTE_SCALE_SOL as u128 * pp.rb as u128 / pp.rq as u128;
     let band = abs::QUOTE_SCALE_BAND as u128;
-    require!(scale as u128 * band >= at_spot && scale as u128 <= at_spot.saturating_mul(band), HbError::QuoteScaleOutOfBand);
+    let (lo, hi) = (at_spot.div_ceil(band), at_spot.saturating_mul(band));
+    let s = scale as u128;
+    let scale = if s >= lo && s <= hi {
+        scale
+    } else {
+        // outside the band: refused unless the heart registers (clamped into [lo, hi], never 0, at most u64)
+        require!(trusted && hi > 0, HbError::QuoteScaleOutOfBand);
+        let clamped = s.max(lo).min(hi).min(u64::MAX as u128).max(1) as u64;
+        msg!("hb:register quote_scale clamped {} -> {}", scale, clamped);
+        clamped
+    };
     // the first fuel reference: max(the pool's spot, the pair's price at the coin's create = 30 SOL / quote_scale).
     // register_coin is permissionless, so the pool's spot may have been pushed down inside the registration bundle;
     // the floor keeps such a push from seeding the reference under the create price (review 16.12). scale > 0 here.
@@ -1160,11 +1203,184 @@ fn check_pair(quote_mint: &AccountInfo, quote_prog: &Pubkey, curve: &AccountInfo
 }
 
 /// A legacy registration's terms: the split stored in Coin and the old keyed wallet the mint's fee share pays.
+/// `exact_bps` (17.12 evening, legacy exact mode, 3.5): 0 = the stored whole-bps split, as before; otherwise the wallet's
+/// share in the sharing config, and the platform's part of each sweep is counted by the cut record (mode 2) so that the
+/// platform gets exactly 20 % of the coin's total creator fees.
 #[derive(Clone, Copy)]
 struct LegacyTerms {
     platform_bps: u16,
     infra_bps: u16,
     wallet: Pubkey,
+    exact_bps: u16,
+}
+
+/// The vault's value V as the cut counts it (UPGRADE_ALL_COINS.md 2.3): a SOL coin's lamports plus the wSOL amount of
+/// its quote account (0 while that account does not exist); a token coin's quote-token amount (its lamports are pump's
+/// rent money and fuel's proceeds, never fees).
+fn vault_value(c: &Coin, vault: &AccountInfo, vault_quote: &AccountInfo) -> Result<u64, ProgramError> {
+    let q = token_amount_or_zero(vault_quote)?;
+    Ok(if c.quote_is_sol == 1 { vault.lamports().saturating_add(q) } else { q })
+}
+
+/// The vault's floor: rent-exempt(0) + RESERVE_LAMPORTS (what the cut never takes from a SOL coin's lamports)
+fn vault_floor() -> Result<u64, ProgramError> {
+    Ok(rent_exempt(0)?.saturating_add(abs::RESERVE_LAMPORTS))
+}
+
+/// What settle_cut could pay out of a vault holding `lamports` and `q` of its quote account: a SOL coin's lamports above
+/// the floor plus its wSOL; a token coin's quote token.
+fn cut_payable(c: &Coin, floor: u64, lamports: u64, q: u64) -> u64 {
+    if c.quote_is_sol == 1 { lamports.saturating_sub(floor).saturating_add(q) } else { q }
+}
+
+/// The coin's cut record is armed (mode 1). Only a coin whose vault holds 9 500 or 10 000 bps can be (legacy coins
+/// hold 0), so every other coin pays one comparison of a field Coin::load already read; the record is a byte of the
+/// account. The handlers then work on the record in the account itself (cut_open, cut_close, cut_spend, cut_owed),
+/// so an unarmed coin's instruction carries no copy of it.
+#[inline(always)]
+fn is_armed(c: &Coin, coin: &AccountInfo) -> bool {
+    c.vault_share_bps >= OUTSIDE_VAULT_SHARE_BPS && record_armed(coin)
+}
+#[cold]
+#[inline(never)]
+fn record_armed(coin: &AccountInfo) -> bool {
+    coin.try_borrow_data().map(|d| CoinCut::mode_of(&d) == CUT_VAULT).unwrap_or(false)
+}
+
+/// open on the record in the account (an armed coin): count what V gained since the last count
+#[cold]
+#[inline(never)]
+fn cut_open(coin: &AccountInfo, v: u64) -> ProgramResult {
+    let mut d = coin.try_borrow_mut_data()?;
+    let mut k = CoinCut::load(&d)?;
+    k.open(v);
+    k.store(&mut d);
+    Ok(())
+}
+
+/// close on the record in the account (an armed coin): V as the instruction leaves it
+#[cold]
+#[inline(never)]
+fn cut_close(coin: &AccountInfo, v: u64) -> ProgramResult {
+    let mut d = coin.try_borrow_mut_data()?;
+    let mut k = CoinCut::load(&d)?;
+    k.close(v);
+    k.store(&mut d);
+    Ok(())
+}
+
+/// spend on the record in the account (an armed SOL coin's lamport-only instruction): `x` lamports left the vault
+#[cold]
+#[inline(never)]
+fn cut_spend(coin: &AccountInfo, x: u64) -> ProgramResult {
+    let mut d = coin.try_borrow_mut_data()?;
+    let mut k = CoinCut::load(&d)?;
+    k.spend(x);
+    k.store(&mut d);
+    Ok(())
+}
+
+/// An armed SOL coin's fee refund would leave the vault under its floor + the refund + `hold` (what it owes the platform
+/// beyond its wSOL): the refund is skipped ("cut"), logged, never an error. Only called with hold > 0.
+#[cold]
+#[inline(never)]
+fn cut_blocks_refund(g: &Global, vault: &AccountInfo, hold: u64) -> Result<bool, ProgramError> {
+    let amount = g.fee_refund_lamports.min(abs::MAX_FEE_REFUND_LAMPORTS);
+    let blocked = amount > 0 && vault.lamports() < vault_floor()?.saturating_add(amount).saturating_add(hold);
+    if blocked {
+        msg!("hb:fee_refund skip cut");
+    }
+    Ok(blocked)
+}
+
+/// The end of an armed coin's trade: the keeper's fee refund unless it would leave less above the floor than `hold`
+/// (what the coin owes beyond its wSOL; cut_blocks_refund), Coin stored, close at V now (a SOL coin's lamports + `q1` of
+/// wSOL; a token coin's `q1`).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cut_trade_end<'a>(
+    program_id: &Pubkey, g: &Global, c: &mut Coin, coin: &AccountInfo<'a>, caller: &AccountInfo<'a>, vault: &AccountInfo<'a>,
+    system: Option<&AccountInfo<'a>>, ixs: Option<&AccountInfo<'a>>, slot: u64, ts: u64, hold: u64, q1: u64, fallback: bool,
+) -> ProgramResult {
+    if !fallback && (hold == 0 || !cut_blocks_refund(g, vault, hold)?) {
+        fee_refund(program_id, g, c, coin, caller, vault, system, ixs, slot, ts)?;
+    }
+    c.store(&mut coin.try_borrow_mut_data()?);
+    cut_close(coin, if c.quote_is_sol == 1 { vault.lamports().saturating_add(q1) } else { q1 })
+}
+
+/// wrap of an armed coin: open at `v`, and the lamports its refund must leave (what is owed beyond `wsol`)
+#[cold]
+#[inline(never)]
+fn cut_wrap(coin: &AccountInfo, v: u64, wsol: u64) -> Result<u64, ProgramError> {
+    cut_open(coin, v)?;
+    Ok(cut_owed(coin, 0)?.saturating_sub(wsol))
+}
+
+/// What the armed coin owes now, after a spend of `x` (0 = none) of its lamports (CoinCut::owed_if_spent)
+#[cold]
+#[inline(never)]
+fn cut_owed(coin: &AccountInfo, x: u64) -> Result<u64, ProgramError> {
+    Ok(CoinCut::load(&coin.try_borrow_data()?)?.owed_if_spent(x))
+}
+
+/// A trade of an armed coin (2.3, 2.5), after the pump call and every check of the trade: no pump-fees SharingConfig in
+/// its account list (no_sharing_config); open at V before the call (`quote0`); then, when something is owed, what
+/// settle_cut could pay after the trade (`cut_payable`) must cover it, unless the trade did not lower it (a sell
+/// bringing quote in): 7140 otherwise (a buy spends; a sell may pay pump's rent in lamports). Returns the lamports the
+/// trade's fee refund must leave above the floor (a SOL coin: what is owed beyond its wSOL). `lam0` / `q0` before
+/// the pump call, `lam1` / `q1` after it.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cut_trade(c: &Coin, coin: &AccountInfo, rest: &[AccountInfo], quote0: u128, lam0: u64, q0: u64, lam1: u64, q1: u64) -> Result<u64, ProgramError> {
+    no_sharing_config(rest)?;
+    cut_open(coin, quote0.min(u64::MAX as u128) as u64)?;
+    let owed = cut_owed(coin, 0)?;
+    if owed > 0 {
+        let floor = vault_floor()?;
+        let (p0, p1) = (cut_payable(c, floor, lam0, q0), cut_payable(c, floor, lam1, q1));
+        require!(p1 >= owed || p1 >= p0, HbError::SpendIntoCut);
+    }
+    Ok(if c.quote_is_sol == 1 { owed.saturating_sub(q1) } else { 0 })
+}
+
+/// An armed coin's trade takes no pump-fees SharingConfig after pump's own accounts (design check 17.12, caution 3):
+/// if pump ever paid creator fees inside a buy or sell when handed one, they would land in the vault as trade proceeds,
+/// out of the cut's count. 7074 (the appended-account rule's error).
+#[inline(never)]
+fn no_sharing_config(rest: &[AccountInfo]) -> ProgramResult {
+    for x in rest.iter() {
+        if *x.owner == PUMP_FEES {
+            let d = x.try_borrow_data()?;
+            require!(!(d.len() >= 8 && d[..8] == DISC_SHARING_CONFIG), HbError::ForeignMarketAccount);
+        }
+    }
+    Ok(())
+}
+
+/// num of the cut for a vault share (9 500 or 10 000) and the burner's own share in the same sharing config (the sum of
+/// its entries): 2 000 - burner. At 9 500 the burner holds at most the other 500; at 10 000 it holds nothing (the vault
+/// is the sole shareholder). Anything else: 7026.
+fn cut_num(vault_bps: u16, burner_bps: u32) -> Result<u16, ProgramError> {
+    let room = 10_000u32.checked_sub(vault_bps as u32).ok_or(HbError::SharesMismatch)?;
+    require!(burner_bps <= room && burner_bps <= PLATFORM_SHARE_BPS as u32, HbError::SharesMismatch);
+    Ok(PLATFORM_SHARE_BPS - burner_bps as u16)
+}
+
+/// Event `Program data: ` + base64 of "hbC0" and 40 bytes: a cut record armed (register_coin, register_legacy in exact
+/// mode, arm_cut): cut_in, pre, seen, slot (u64 each), num u16, den u16, mode u8, flags u8, 2 zero bytes.
+fn armed_event(k: &CoinCut, slot: u64) {
+    let mut ev = [0u8; 40];
+    for (i, v) in [k.cut_in, k.pre, k.seen, slot].iter().enumerate() {
+        ev[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    ev[32..34].copy_from_slice(&k.num.to_le_bytes());
+    ev[34..36].copy_from_slice(&k.den.to_le_bytes());
+    ev[36] = k.mode;
+    ev[37] = k.flags;
+    solana_program::log::sol_log_data(&[b"hbC0", &ev]);
 }
 
 /// Shared by register_coin and register_legacy. Both read pump: the curve's creator is the
@@ -1172,17 +1388,29 @@ struct LegacyTerms {
 /// shareholders are {vault 7 500, burner 2 000, one creator address 500} in any order, or an
 /// outside coin's {vault 9 500, others} / {vault 10 000}. A legacy coin's shareholders name the legacy wallet (bps > 0),
 /// never this coin's vault, and the stored split charges neither the platform nor infra when it already holds a share.
+/// The coin's mint is SPL Token or Token-2022 (17.12 evening); account 11 is that program, and the vault's coin account
+/// is the associated account under it. An SPL mint must be initialized with no mint and no freeze authority (7022): a
+/// freeze authority could freeze the vault's coin account.
+/// An outside coin (9 500 / 10 000) is armed for the cut (CoinCut mode 1): what the vault held before this instruction
+/// (its lamports plus the wSOL of its quote account for a SOL coin, the quote token for a token coin: fees pump paid,
+/// gifts) is read before any CPI (design check must-fix 2) and counted as cut_in; the payer's top-up is not.
+/// `trusted`: config_admin signed register_legacy. For register_coin it is true when Global.keeper or config_admin (not
+/// the default key) signed as any of its accounts (the keeper co-signs the heart's setup transaction). The pair rule may
+/// then clamp quote_scale (check_pair).
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
-fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<LegacyTerms>) -> ProgramResult {
+fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<LegacyTerms>, trusted: bool) -> ProgramResult {
     let a = accs(accounts, 14)?;
     let (payer, global, coin, vault, mint, curve, sharing, quote_mint) = (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]);
-    let (vault_base, vault_quote, system, t22, quote_prog, ata_prog) = (&a[8], &a[9], &a[10], &a[11], &a[12], &a[13]);
+    let (vault_base, vault_quote, system, base_prog, quote_prog, ata_prog) = (&a[8], &a[9], &a[10], &a[11], &a[12], &a[13]);
     require!(payer.is_signer, HbError::MissingSignature);
     let g = load_global(program_id, global)?;
-    // a classic SPL-Token coin (pump create v1) is refused by name; trade, burn and the compiled pump
-    // positions (ids::CURVE_POS / POOL_POS: base token program = Token-2022) handle Token-2022 coins only
-    require!(*mint.owner != SPL_TOKEN, HbError::SplTokenCoinNotSupported);
-    require!(*mint.owner == TOKEN_2022 && *t22.key == TOKEN_2022, HbError::MintNotToken2022);
+    // the coin's own token program: its mint's owner, SPL Token (pump create v1) or Token-2022 (create_v2)
+    require!((*mint.owner == TOKEN_2022 || *mint.owner == SPL_TOKEN) && *base_prog.key == *mint.owner, HbError::MintNotToken2022);
+    if *mint.owner == SPL_TOKEN {
+        let d = mint.try_borrow_data()?;
+        // initialized, no mint authority (COption tag 0..4), no freeze authority (46..50)
+        require!(d.len() >= 82 && d[45] == 1 && d[0..4] == [0u8; 4] && d[46..50] == [0u8; 4], HbError::UnsupportedCoin);
+    }
 
     // the curve: pump's PDA for this mint, creator = the sharing config, not mayhem / cashback
     let (curve_pda, _) = Pubkey::find_program_address(&[b"bonding-curve", mint.key.as_ref()], &PUMP);
@@ -1209,7 +1437,9 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
         require!(*quote_mint.key == curve_quote, HbError::QuoteNotAllowed);
         require!((*quote_prog.key == SPL_TOKEN || *quote_prog.key == TOKEN_2022) && quote_mint.owner == quote_prog.key, HbError::QuoteNotAllowed);
         if g.quote(&curve_quote).is_none() {
-            pair = check_pair(quote_mint, quote_prog.key, curve, accounts.get(14..).unwrap_or(&[]))?;
+            let is = |k: &Pubkey| (g.keeper != Pubkey::default() && *k == g.keeper) || (g.config_admin != Pubkey::default() && *k == g.config_admin);
+            let trusted = trusted || accounts.iter().any(|x| x.is_signer && is(x.key));
+            pair = check_pair(quote_mint, quote_prog.key, curve, accounts.get(14..).unwrap_or(&[]), trusted)?;
         }
     }
 
@@ -1221,8 +1451,9 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
     require!(coin_pda == *coin.key, HbError::WrongCoinAccount);
     require!(coin.data_is_empty() && *coin.owner == SYSTEM, HbError::AlreadyInitialized);
 
-    // the sharing config: pump-fees PDA of the mint, active, admin revoked
-    let creator = {
+    // the sharing config: pump-fees PDA of the mint, active, admin revoked. Returns (creator, vault share, the cut's num
+    // and den: num 0 = no cut)
+    let (creator, vault_share_bps, cut_mode, cut_num_bps, cut_den_bps) = {
         let (sh_pda, _) = Pubkey::find_program_address(&[b"sharing-config", mint.key.as_ref()], &PUMP_FEES);
         require!(sh_pda == *sharing.key && *sharing.owner == PUMP_FEES, HbError::WrongSharingConfig);
         use crate::ids::sharing_layout as S;
@@ -1238,12 +1469,13 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
                 // - a coin launched into the program: exactly {vault 7 500, burner 2 000, one creator 500}, in
                 //   any order. The creator is any one key but the vault, the burner and the default key; a key listed
                 //   twice (the vault or the burner as the creator included) is refused.
-                // - outside 95 %: the vault holds exactly 9 500 bps, listed once; any other shareholders.
+                // - outside 95 %: the vault holds exactly 9 500 bps, listed once; any other shareholders (the burner's
+                //   own entries, summed, at most the other 500).
                 // - outside 100 % (old form): the vault is the sole shareholder with 10 000 bps.
                 // pump pays every shareholder in one instruction, so every shareholder but
                 // the vault and the burner must be payable by pump; its account is passed from index 14 on.
                 require!(n >= 1 && sd.len() >= S::SHAREHOLDERS + n * S::SHAREHOLDER_SIZE, HbError::SharesMismatch);
-                let (mut vault_bps, mut vault_seen, mut burner_seen, mut burner_bps) = (0u16, 0u32, 0u32, 0u16);
+                let (mut vault_bps, mut vault_seen, mut burner_seen, mut burner_bps, mut burner_sum) = (0u16, 0u32, 0u32, 0u16, 0u32);
                 let (mut creator, mut creator_bps, mut others) = (Pubkey::default(), 0u16, 0u32);
                 for i in 0..n {
                     let o = S::SHAREHOLDERS + i * S::SHAREHOLDER_SIZE;
@@ -1255,6 +1487,7 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
                     } else if k == g.burner {
                         burner_seen += 1;
                         burner_bps = bps;
+                        burner_sum += bps as u32;
                     } else {
                         require!(k != Pubkey::default(), HbError::SharesMismatch);
                         check_payable(accounts.get(14..).unwrap_or(&[]), &k)?;
@@ -1271,12 +1504,13 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
                             n == 3 && burner_seen == 1 && burner_bps == PLATFORM_SHARE_BPS && others == 1 && creator_bps == CREATOR_SHARE_BPS,
                             HbError::SharesMismatch
                         );
-                        (creator, VAULT_SHARE_BPS)
+                        (creator, VAULT_SHARE_BPS, CUT_NONE, 0, 0)
                     }
-                    OUTSIDE_VAULT_SHARE_BPS => (Pubkey::default(), OUTSIDE_VAULT_SHARE_BPS),
+                    // a coin launched elsewhere: the platform's 20 % is the program's cut (UPGRADE_ALL_COINS.md 2.1)
+                    OUTSIDE_VAULT_SHARE_BPS => (Pubkey::default(), OUTSIDE_VAULT_SHARE_BPS, CUT_VAULT, cut_num(OUTSIDE_VAULT_SHARE_BPS, burner_sum)?, OUTSIDE_VAULT_SHARE_BPS),
                     OUTSIDE_SOLE_SHARE_BPS => {
                         require!(n == 1, HbError::SharesMismatch);
-                        (Pubkey::default(), OUTSIDE_SOLE_SHARE_BPS)
+                        (Pubkey::default(), OUTSIDE_SOLE_SHARE_BPS, CUT_VAULT, cut_num(OUTSIDE_SOLE_SHARE_BPS, 0)?, OUTSIDE_SOLE_SHARE_BPS)
                     }
                     _ => return Err(HbError::SharesMismatch.into()),
                 }
@@ -1287,6 +1521,7 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
                 // does not charge the platform / infra a second time
                 require!(n >= 1 && sd.len() >= S::SHAREHOLDERS + n * S::SHAREHOLDER_SIZE, HbError::WrongSharingConfig);
                 let (mut seen_wallet, mut burner_holds, mut infra_holds) = (false, false, false);
+                let (mut wallet_sum, mut burner_sum) = (0u32, 0u32);
                 for i in 0..n {
                     let o = S::SHAREHOLDERS + i * S::SHAREHOLDER_SIZE;
                     let k = key_at(&sd, o)?;
@@ -1295,8 +1530,12 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
                     if k == t.wallet && bps > 0 {
                         seen_wallet = true;
                     }
+                    if k == t.wallet {
+                        wallet_sum += bps as u32;
+                    }
                     if k == g.burner && bps > 0 {
                         burner_holds = true;
+                        burner_sum += bps as u32;
                     }
                     if k == g.infra && bps > 0 {
                         infra_holds = true;
@@ -1304,23 +1543,39 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
                 }
                 require!(seen_wallet, HbError::LegacyWalletNotShareholder);
                 require!(!(burner_holds && t.platform_bps > 0) && !(infra_holds && t.infra_bps > 0), HbError::LegacyShareTwice);
-                (Pubkey::default(), 0)
+                if t.exact_bps == 0 {
+                    (Pubkey::default(), 0, CUT_NONE, 0, 0)
+                } else {
+                    // exact mode: the platform's 20 % of the total, counted over the coin's life (3.5)
+                    require!(t.platform_bps == 0 && wallet_sum == t.exact_bps as u32, HbError::LegacyShareMismatch);
+                    require!(burner_sum < PLATFORM_SHARE_BPS as u32, HbError::LegacyShareTwice);
+                    (Pubkey::default(), 0, CUT_LEGACY, PLATFORM_SHARE_BPS - burner_sum as u16, t.exact_bps)
+                }
             }
         }
     };
-    let (creator, vault_share_bps) = creator;
 
-    let (vb, _) = ata_address(&vault_pda, mint.key, &TOKEN_2022);
+    let (vb, _) = ata_address(&vault_pda, mint.key, mint.owner);
     require!(vb == *vault_base.key, HbError::WrongVaultBaseAccount);
     let (vq, _) = ata_address(&vault_pda, quote_mint.key, quote_prog.key);
     require!(vq == *vault_quote.key, HbError::WrongVaultQuoteAccount);
 
     let clock = Clock::get()?;
 
+    // an outside coin: what the vault holds before this instruction's first CPI (fees pump paid, gifts) is the cut's
+    // first count (must-fix 2: a SOL coin's lamports and the wSOL of its quote account if pump or anyone opened it; a
+    // token coin's quote account if it exists)
+    let pre = if cut_mode == CUT_VAULT {
+        let q = token_amount_or_zero(vault_quote)?;
+        if quote_is_sol { vault.lamports().saturating_add(q) } else { q }
+    } else {
+        0
+    };
+
     // create: coin state, the vault's token accounts (base now; a paired coin's quote now, wSOL at migration),
     // and top the vault up to rent + the compiled reserve so distributions never meet an empty account
     create_pda(payer, coin, COIN_LEN, program_id, &[SEED_COIN, mint.key.as_ref(), &[coin_bump]])?;
-    create_ata_idempotent(payer, vault_base, vault, mint, system, t22, ata_prog)?;
+    create_ata_idempotent(payer, vault_base, vault, mint, system, base_prog, ata_prog)?;
     if !quote_is_sol {
         create_ata_idempotent(payer, vault_quote, vault, quote_mint, system, quote_prog, ata_prog)?;
     }
@@ -1356,8 +1611,17 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
     // migrate_venue, only CUR is written: a push before the registration in its own slot is not a reference there.
     let ref_rate = crate::rules::effective(&g.rules, now_ts(&clock)).ref_rate;
     crate::rules::seed(&mut c, ref_rate, curve_spot, clock.slot);
-    c.store(&mut coin.try_borrow_mut_data()?);
-    msg!("hb:register_coin {} sol={} legacy={} creator={} vault_bps={} pair={} scale={}", mint.key, quote_is_sol, legacy.is_some(), creator, vault_share_bps, pair.kind, pair.scale);
+    let mut d = coin.try_borrow_mut_data()?;
+    c.store(&mut d);
+    if cut_mode != CUT_NONE {
+        // mode 1: cut_in = pre (counted), seen = V now (the top-up is not counted); mode 2: everything from the sweeps
+        let seen = if cut_mode == CUT_VAULT { vault_value(&c, vault, vault_quote)? } else { 0 };
+        let k = CoinCut { mode: cut_mode, flags: 0, num: cut_num_bps, den: cut_den_bps, seen, cut_in: pre, paid: 0, pre, last_slot: 0, settles: 0 };
+        k.store(&mut d);
+        armed_event(&k, clock.slot);
+    }
+    drop(d);
+    msg!("hb:register_coin {} sol={} legacy={} creator={} vault_bps={} pair={} scale={} cut={}", mint.key, quote_is_sol, legacy.is_some(), creator, vault_share_bps, pair.kind, pair.scale, cut_mode);
     Ok(())
 }
 
@@ -1367,7 +1631,13 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
 /// then 15 the legacy wallet [s] (the old keyed wallet the mint's fee share pays), 16 its marker [w]
 /// (PDA ["legacy", wallet]), then 17.. (optional) what register_coin takes from 14 on: for a coin quoted in a pump coin,
 /// the pair's canonical pool against WSOL and its two token accounts (the pair rule). Args: platform_bps u16, infra_bps
-/// u16 (each under its compiled-in maximum).
+/// u16 (each under its compiled-in maximum), then optionally wallet_share_bps u16 (17.12 evening, legacy exact mode):
+/// the wallet's share in the sharing config (the sum of its entries must equal it, 5 000..=10 000), platform_bps must be
+/// 0 (else 7141); the platform's part of each sweep / deposit is then counted by the cut record (CoinCut mode 2, num =
+/// 2 000 - the burner's own share, den = wallet_share_bps; the burner at 2 000 or more: 7078), so it gets exactly 20 %
+/// of the coin's total creator fees over the coin's life (a keyed Way 2 wallet at 9 500: 2 000 / 9 500 of each sweep,
+/// which no whole-bps split can express). Without it everything runs as before. config_admin signs, so a pair coin's
+/// quote_scale may be clamped (check_pair).
 /// The wallet signs (its owner binds it to this coin), is a System account and a shareholder
 /// of this mint's sharing config, and gets one marker, so it belongs to exactly one coin; a second registration of
 /// the same wallet fails with AlreadyInitialized. Register and assign the wallet in one transaction: once assigned to
@@ -1381,8 +1651,15 @@ fn register_legacy(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -
     require!(*a[0].key == g.config_admin, HbError::NotAdmin);
     let mut r = R::new(args);
     let (p, i) = (r.u16()?, r.u16()?);
+    let exact = if r.done() { 0 } else { r.u16()? };
     require!(r.done(), HbError::InvalidInstruction);
     require!(p <= abs::MAX_LEGACY_PLATFORM_BPS && i <= abs::MAX_LEGACY_INFRA_BPS, HbError::ValueOutOfBounds);
+    if exact != 0 || args.len() > 4 {
+        require!(
+            p == 0 && (abs::MIN_LEGACY_EXACT_SHARE_BPS..=abs::MAX_LEGACY_EXACT_SHARE_BPS).contains(&exact),
+            HbError::LegacyShareMismatch
+        );
+    }
     let (wallet, marker) = (&a[15], &a[16]);
     require!(wallet.is_signer, HbError::MissingSignature);
     require!(
@@ -1391,14 +1668,14 @@ fn register_legacy(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -
         HbError::WrongLegacyWallet
     );
     let mint = *a[5].key;
-    let terms = Some(LegacyTerms { platform_bps: p, infra_bps: i, wallet: *wallet.key });
+    let terms = Some(LegacyTerms { platform_bps: p, infra_bps: i, wallet: *wallet.key, exact_bps: exact });
     if a.len() > 17 {
         // the register_coin list: its 14 fixed accounts, then the accounts after the marker as its accounts 14..
         let mut v: Vec<AccountInfo> = a[1..15].to_vec();
         v.extend_from_slice(&a[17..]);
-        register_inner(program_id, &v, terms)?;
+        register_inner(program_id, &v, terms, true)?;
     } else {
-        register_inner(program_id, &a[1..15], terms)?;
+        register_inner(program_id, &a[1..15], terms, true)?;
     }
     // the marker: one wallet, one coin
     let (mpda, mbump) = Pubkey::find_program_address(&[SEED_LEGACY, wallet.key.as_ref()], program_id);
@@ -1417,6 +1694,32 @@ fn legacy_split(c: &Coin, amount: u64) -> (u64, u64, u64) {
     (p, i, amount - p - i)
 }
 
+/// A legacy coin's cut record when it was registered in exact mode (CoinCut mode 2), or None (the stored whole-bps
+/// split, as before). Such a coin's sweep / deposit must write the record every time, so Coin must be writable
+/// (7142, design check must-fix 6: with a stale record each payment would round on its own).
+fn legacy_cut(coin: &AccountInfo) -> Result<Option<CoinCut>, ProgramError> {
+    let d = coin.try_borrow_data()?;
+    if CoinCut::mode_of(&d) != CUT_LEGACY {
+        return Ok(None);
+    }
+    require!(coin.is_writable, HbError::CutRecordReadOnly);
+    Ok(Some(CoinCut::load(&d)?))
+}
+
+/// legacy exact mode (3.5): (platform, infra, vault) of `amount`, the platform's part counted over the coin's life:
+/// p = floor((cut_in + amount) x num / den) - paid, i = floor(amount x infra_bps / 10 000), v = amount - p - i; the
+/// record takes amount into cut_in and p into paid. The wallet's share is at least 5 000 bps, so p <= 0.4 x amount + 1
+/// and p + i <= amount; checked anyway.
+fn legacy_split_exact(c: &Coin, k: &mut CoinCut, amount: u64) -> Result<(u64, u64, u64), ProgramError> {
+    let total = k.cut_in.checked_add(amount).ok_or(HbError::MathOverflow)?;
+    let p = CoinCut::due(total, k.num, k.den).saturating_sub(k.paid);
+    let i = (amount as u128 * c.legacy_infra_bps as u128 / BPS) as u64;
+    let v = amount.checked_sub(p).and_then(|x| x.checked_sub(i)).ok_or(HbError::MathOverflow)?;
+    k.cut_in = total;
+    k.paid = k.paid.saturating_add(p);
+    Ok((p, i, v))
+}
+
 fn check_payouts(g: &Global, platform: &AccountInfo, infra: &AccountInfo) -> ProgramResult {
     require!(*platform.key == g.burner && *infra.key == g.infra, HbError::WrongPayoutAccount);
     Ok(())
@@ -1425,7 +1728,8 @@ fn check_payouts(g: &Global, platform: &AccountInfo, infra: &AccountInfo) -> Pro
 // ---------------------------------------------------------------- 11 deposit_legacy (anyone)
 
 /// Accounts: payer [s,w], global, coin, vault [w], platform [w] (= Global.burner), infra [w] (= Global.infra), system.
-/// Args: amount u64. The payer's lamports go out in the coin's stored split; the vault gets the rest.
+/// Args: amount u64. The payer's lamports go out in the coin's stored split; the vault gets the rest. A coin registered
+/// in exact mode (CoinCut mode 2) takes Coin [w] (7142) and splits by its cut record (legacy_split_exact).
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
 fn deposit_legacy(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
     let a = accs(accounts, 7)?;
@@ -1441,10 +1745,17 @@ fn deposit_legacy(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) ->
     let amount = r.u64()?;
     require!(r.done(), HbError::InvalidInstruction);
     require!(amount > 0, HbError::ZeroAmount);
-    let (p, i, v) = legacy_split(&c, amount);
+    let mut cut = legacy_cut(coin)?;
+    let (p, i, v) = match cut.as_mut() {
+        Some(k) => legacy_split_exact(&c, k, amount)?,
+        None => legacy_split(&c, amount),
+    };
     if p > 0 { system_transfer(payer, platform, p, &[])?; }
     if i > 0 { system_transfer(payer, infra, i, &[])?; }
-    system_transfer(payer, vault, v, &[])?;
+    if v > 0 { system_transfer(payer, vault, v, &[])?; }
+    if let Some(k) = cut {
+        k.store(&mut coin.try_borrow_mut_data()?);
+    }
     msg!("hb:deposit_legacy vault={} platform={} infra={}", v, p, i);
     Ok(())
 }
@@ -1466,7 +1777,8 @@ fn check_legacy_marker(program_id: &Pubkey, marker: &AccountInfo, wallet: &Pubke
 /// no refund, the sweep runs the same).
 /// The old keyed wallet, once its owner signed System `assign` to hb_vault, is a program-owned account with no data:
 /// its lamports above the rent minimum go out in the stored split. No destination is taken from the caller: the
-/// marker names the one mint whose vault the wallet pays.
+/// marker names the one mint whose vault the wallet pays. A coin registered in exact mode (CoinCut mode 2) takes Coin
+/// [w] whoever sweeps (7142) and splits by its cut record (legacy_split_exact), written at every sweep.
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
 fn sweep_legacy(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let a = accs(accounts, 8)?;
@@ -1482,7 +1794,11 @@ fn sweep_legacy(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     let floor = rent_exempt(0)?;
     let amount = wallet.lamports().saturating_sub(floor);
     require!(amount > 0, HbError::ZeroAmount);
-    let (p, i, v) = legacy_split(&c, amount);
+    let mut cut = legacy_cut(coin)?;
+    let (p, i, v) = match cut.as_mut() {
+        Some(k) => legacy_split_exact(&c, k, amount)?,
+        None => legacy_split(&c, amount),
+    };
     // the fee refund of an actor's sweep (a moved coin's standalone sweep is then paid back like its trades). Only in
     // the refund form (System as account 8, the instructions sysvar last, Coin writable); the old 8-account form and
     // every other caller run exactly as before and store nothing. Every check of the sweep is done by now and the
@@ -1499,6 +1815,9 @@ fn sweep_legacy(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     **platform.try_borrow_mut_lamports()? += p;
     **infra.try_borrow_mut_lamports()? += i;
     **vault.try_borrow_mut_lamports()? += v;
+    if let Some(k) = cut {
+        k.store(&mut coin.try_borrow_mut_data()?);
+    }
     msg!("hb:sweep_legacy vault={} platform={} infra={}", v, p, i);
     Ok(())
 }
@@ -1561,10 +1880,20 @@ fn migrate_venue(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     }
     require!(*quote_mint.key == c.quote_mint && *quote_prog.key == c.quote_program, HbError::QuoteNotAllowed);
     require!(*vault_quote.key == c.vault_quote, HbError::WrongVaultQuoteAccount);
+    // an armed coin (the platform's cut): open before any CPI (V now, what came from outside since the last count)
+    let armed = is_armed(&c, coin);
+    let owed = if armed {
+        cut_open(coin, vault_value(&c, vault, vault_quote)?)?;
+        cut_owed(coin, 0)?
+    } else {
+        0
+    };
     // the vault pays its own quote account when it can: not created yet, the vault writable, and after it the vault
-    // still holds its floor and one refund. (A coin quoted in a token had it opened at registration: nothing to pay.)
+    // still holds its floor, one refund and what it owes the platform. (A coin quoted in a token had it opened at
+    // registration: nothing to pay.)
     let need = if is_uncreated(vault_quote) { rent_exempt(token_layout::BASE_LEN)?.saturating_sub(vault_quote.lamports()) } else { 0 };
-    let keep = rent_exempt(0)?.saturating_add(abs::RESERVE_LAMPORTS).saturating_add(g.fee_refund_lamports.min(abs::MAX_FEE_REFUND_LAMPORTS));
+    let keep = rent_exempt(0)?.saturating_add(abs::RESERVE_LAMPORTS).saturating_add(g.fee_refund_lamports.min(abs::MAX_FEE_REFUND_LAMPORTS)).saturating_add(owed);
+    let lam_before = vault.lamports();
     if need > 0 && c.quote_is_sol == 1 && vault.is_writable && vault.lamports() >= keep.saturating_add(need) {
         let bump = [c.vault_bump];
         let mint_key = c.mint;
@@ -1573,6 +1902,12 @@ fn migrate_venue(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
         msg!("hb:migrate_venue vault paid {}", need);
     } else {
         create_ata_idempotent(payer, vault_quote, vault, quote_mint, system, quote_prog, ata_prog)?;
+    }
+    if armed {
+        // the vault's own payment is not inflow; lamports someone sent to the account's address before it existed
+        // became wSOL inside the create: counted (open again)
+        cut_spend(coin, lam_before.saturating_sub(vault.lamports()))?;
+        cut_open(coin, vault_value(&c, vault, vault_quote)?)?;
     }
     c.venue = 1;
     c.pool = *pool.key;
@@ -1595,8 +1930,14 @@ fn migrate_venue(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     crate::rules::seed(&mut c, ref_rate, spot, slot);
     msg!("hb:migrate_venue pool={}", pool.key);
     // the keeper's fee refund when the keeper pays for the switch (vault passed [w]); anyone else: no refund
-    fee_refund(program_id, &g, &mut c, coin, payer, vault, Some(system), trailing_ixs_sysvar(a), slot, now_ts(&clock))?;
+    let hold = if armed && c.quote_is_sol == 1 { cut_owed(coin, 0)?.saturating_sub(token_amount_or_zero(vault_quote)?) } else { 0 };
+    if hold == 0 || !cut_blocks_refund(&g, vault, hold)? {
+        fee_refund(program_id, &g, &mut c, coin, payer, vault, Some(system), trailing_ixs_sysvar(a), slot, now_ts(&clock))?;
+    }
     c.store(&mut coin.try_borrow_mut_data()?);
+    if armed {
+        cut_close(coin, vault_value(&c, vault, vault_quote)?)?;
+    }
     Ok(())
 }
 
@@ -1743,6 +2084,9 @@ fn poke(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
 /// Moves lamports of the vault into the vault's own wSOL account (pool coins quoted in SOL).
 /// When the caller is the keeper [s, w], coin is passed [w] and the instructions sysvar follows as account 7 (last),
 /// the wrap carries the fee refund. While the refund is on, anyone else leaves abs::REFUND_BUFFER_LAMPORTS unwrapped (7106).
+/// An armed coin (the cut): a wrap moves V nowhere (lamports into the vault's own wSOL account). With Coin [w] it opens
+/// after the first sync_native (so lamports someone sent to the wSOL account are counted) and closes after its refund;
+/// with Coin read-only nothing is stored and what sync_native folded in is counted at the next open.
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
 fn wrap(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
     let a = accs(accounts, 7)?;
@@ -1782,17 +2126,27 @@ fn wrap(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     msg!("hb:wrap {}", amount);
     // the keeper's fee refund (anyone may wrap; only the keeper is refunded, and only with Coin writable)
     let clock = Clock::get()?;
-    if fee_refund(program_id, &g, &mut c, coin, caller, vault, Some(system), trailing_ixs_sysvar(a), clock.slot, now_ts(&clock))? > 0 {
+    // an armed coin with Coin [w]: open at V after the first sync_native (the wrap itself moved V nowhere: lamports into
+    // the vault's own wSOL account, checked to the unit), so the refund keeps what is owed beyond the wSOL
+    let armed = coin.is_writable && is_armed(&c, coin);
+    let hold = if armed { cut_wrap(coin, vault.lamports().saturating_add(q0 + amount), q0 + amount)? } else { 0 };
+    let refunded = if hold > 0 && cut_blocks_refund(&g, vault, hold)? { 0 } else { fee_refund(program_id, &g, &mut c, coin, caller, vault, Some(system), trailing_ixs_sysvar(a), clock.slot, now_ts(&clock))? };
+    if refunded > 0 {
         c.store(&mut coin.try_borrow_mut_data()?);
+    }
+    if armed {
+        cut_close(coin, vault.lamports().saturating_add(q0 + amount))?;
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------- 4 burn (keeper only)
 
-/// Accounts: caller [s] (the keeper), global, coin [w], vault, vault_base [w], mint [w], token_2022,
-/// 7 system (optional: with it, the vault [w], the keeper [w] and the instructions sysvar as the last account 8,
-/// the burn carries the fee refund). Args: amount u64.
+/// Accounts: caller [s] (the keeper), global, coin [w], vault, vault_base [w], mint [w], token program (the coin's own:
+/// its mint's owner, SPL Token or Token-2022), 7 system (optional: with it, the vault [w], the keeper [w] and the
+/// instructions sysvar as the last account 8, the burn carries the fee refund). Args: amount u64.
+/// An armed SOL coin (the cut): the refund is the burn's only move of V (lamports): it is recorded (CoinCut::spend), and
+/// skipped ("cut") when it would leave less than the vault owes.
 /// Keeper only (BurnKeeperOnly); the fallback burns inside its own buy (trade), only what that buy got.
 /// Any amount up to the whole stock in one call.
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
@@ -1810,7 +2164,8 @@ fn burn(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     check_vault(program_id, &c, vault)?;
     require!(*vault_base.key == c.vault_base, HbError::WrongVaultBaseAccount);
     require!(*mint.key == c.mint, HbError::WrongMint);
-    require!(*t22.key == TOKEN_2022, HbError::WrongProgramId);
+    // the coin's own token program: its mint's owner (see trade)
+    require!(*t22.key == *mint.owner, HbError::WrongProgramId);
     let mut r = R::new(args);
     let amount = r.u64()?;
     require!(r.done(), HbError::InvalidInstruction);
@@ -1828,8 +2183,15 @@ fn burn(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     keeper_alive(&g, &mut c, clock.slot, now_ts(&clock));
     // the fee refund needs the vault writable and the System program as account 7 (optional; without it the
     // burn runs and pays no refund)
-    fee_refund(program_id, &g, &mut c, coin, caller, vault, a.get(7), trailing_ixs_sysvar(a), clock.slot, now_ts(&clock))?;
+    let armed = c.quote_is_sol == 1 && is_armed(&c, coin);
+    let (lam0, hold) = if armed { (vault.lamports(), cut_owed(coin, g.fee_refund_lamports.min(abs::MAX_FEE_REFUND_LAMPORTS))?) } else { (0, 0) };
+    if hold == 0 || !cut_blocks_refund(&g, vault, hold)? {
+        fee_refund(program_id, &g, &mut c, coin, caller, vault, a.get(7), trailing_ixs_sysvar(a), clock.slot, now_ts(&clock))?;
+    }
     c.store(&mut coin.try_borrow_mut_data()?);
+    if armed {
+        cut_spend(coin, lam0.saturating_sub(vault.lamports()))?;
+    }
     msg!("hb:burn {}", amount);
     Ok(())
 }
@@ -1839,7 +2201,8 @@ fn burn(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
 /// Accounts:
 ///   0 caller [s]  1 global  2 coin [w]  3 vault [w]  4 vault_base [w]  5 vault_quote [w]
 ///   6 market [w] (curve or pool)  7 market_base  8 market_quote (the pool's token accounts; on the curve any account)
-///   9 token_2022  10 mint [w]  11 target program (pump or PumpSwap)  12.. the pump instruction's own accounts
+///   9 the coin's token program (its mint's owner: Token-2022, or SPL Token for a pump create-v1 coin)  10 mint [w]
+///   11 target program (pump or PumpSwap)  12.. the pump instruction's own accounts
 /// Args: side u8 (0 buy, 1 sell), allow index u8, amount u64 (quote in for a buy, base in for a sell),
 ///       limit u64 (min base out / min quote out), reason u8 (a label for the log; no check reads it).
 /// A keeper trade may complete the curve. Its bounds are custody (the vault and its token accounts unchanged by the
@@ -1878,7 +2241,11 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     require!(*vault_base.key == c.vault_base, HbError::WrongVaultBaseAccount);
     require!(*vault_quote.key == c.vault_quote, HbError::WrongVaultQuoteAccount);
     require!(*mint.key == c.mint, HbError::WrongMint);
-    require!(*t22.key == TOKEN_2022, HbError::WrongProgramId);
+    // the coin's own token program: its mint's owner (design check 17.12, must-fix 5: read at every use, never stored).
+    // register_coin / register_legacy refused a mint owned by anything but SPL Token or Token-2022 and pinned vault_base
+    // as the associated account under that owner; a mint's owner never changes (only its token program could reassign
+    // it, and neither does), so this one comparison carries both, at the cost of the Token-2022 comparison it replaces.
+    require!(*t22.key == *mint.owner, HbError::WrongProgramId);
     let program = if c.venue == 0 { PUMP } else { PUMP_AMM };
     require!(*target.key == program, HbError::WrongProgramId);
 
@@ -1903,7 +2270,7 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     // whatever an entry stored in Global holds, the accounts sit at the compiled positions of the venue,
     // the fixed keys are pinned, and no other pool / curve or token account of the coin's mints is anywhere in the list
     require!(entry_positions_compiled(&e), HbError::IndexMapNotCompiled);
-    check_pump_accounts(&c, vault.key, rest)?;
+    check_pump_accounts(&c, vault.key, t22.key, rest)?;
 
     require!(amount > 0, HbError::ZeroAmount);
     let sol = c.quote_is_sol == 1;
@@ -1963,7 +2330,7 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     // the vault System-owned with no data; each token account still there (or still not created), same program and
     // length, same mint, Initialized, the vault as owner field, no delegate, no close authority.
     require!(*vault.owner == SYSTEM && vault.data_is_empty(), HbError::VaultChangedByCpi);
-    check_vault_token_after(vault_base, &snap_b, &c.mint, vault.key, &TOKEN_2022)?;
+    check_vault_token_after(vault_base, &snap_b, &c.mint, vault.key, t22.key)?;
     check_vault_token_after(vault_quote, &snap_q, &c.quote_mint, vault.key, &c.quote_program)?;
     // appended accounts, as pump left them (an address that was empty before the call included). This second look is
     // part of the rule, not a repeat: an empty address and a zeroed account of token-account length pass the look
@@ -1975,6 +2342,10 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     let b1 = token_amount_or_zero(vault_base)?;
     let q1 = token_amount_or_zero(vault_quote)?;
     let quote1: u128 = if sol { lam1 as u128 + q1 as u128 } else { q1 as u128 };
+    // an armed coin (the platform's cut): open at V before the pump call (quote0: what came from outside since the last
+    // count; the record is written now, nothing between the two readings touched it) and the reserve (cut_trade)
+    let armed = is_armed(&c, coin);
+    let hold = if armed { cut_trade(&c, coin, rest, quote0, lam0, q0, lam1, q1)? } else { 0 };
     let lam_drop = lam0.saturating_sub(lam1) as u128;
     let (amount, limit) = (amount as u128, limit as u128);
 
@@ -2102,6 +2473,7 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     let after = Snapshot { rq: rq1, rb: rb1, vault_quote: quote1.min(u64::MAX as u128) as u64, vault_base: b1 };
     policy_check(&c, if buy { Action::Buy } else { Action::Sell }, reason, &before, &after)?;
 
+
     // fallback profile: buy-and-burn, everything bought is burned in the same instruction
     if fallback {
         token_burn(t22, vault_base, mint, vault, got_b as u64, &seeds)?;
@@ -2122,11 +2494,15 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     c.last_trade_slot = slot;
     // the keeper's fee refund, after every check of the trade and outside its numbers (the System program sits at
     // the venue's compiled `system` position of the pump list, checked by check_pump_accounts)
-    if !fallback {
-        let system = rest.get(ids::venue_pos(c.venue).system as usize);
-        fee_refund(program_id, &g, &mut c, coin, caller, vault, system, ixs_sysvar, slot, ts)?;
+    let system = rest.get(ids::venue_pos(c.venue).system as usize);
+    if armed {
+        cut_trade_end(program_id, &g, &mut c, coin, caller, vault, system, ixs_sysvar, slot, ts, hold, q1, fallback)?;
+    } else {
+        if !fallback {
+            fee_refund(program_id, &g, &mut c, coin, caller, vault, system, ixs_sysvar, slot, ts)?;
+        }
+        c.store(&mut coin.try_borrow_mut_data()?);
     }
-    c.store(&mut coin.try_borrow_mut_data()?);
     msg!("hb:trade side={} reason={} fallback={} spent={} got={} sold={} recv={} rent={}", side, reason, fallback as u8, spent_q, got_b, sold_b, recv_q, rent_paid);
     Ok(())
 }
@@ -2162,7 +2538,9 @@ fn keeper_alive(g: &Global, c: &mut Coin, slot: u64, ts: u64) {
 /// - the vault keeps its floor after it: rent_exempt(0) + abs::RESERVE_LAMPORTS, plus Global.rent_allowance on a coin
 ///   quoted in a token (that coin's lamports are only there to pay pump's account rent; its money is the token);
 /// - the keeper's account is rent-exempt after it (a credit to a rent-paying account would fail the transaction). A
-///   keeper that holds 0 lamports and only co-signs therefore never receives a refund ("keeper rent").
+///   keeper that holds 0 lamports and only co-signs therefore never receives a refund ("keeper rent");
+/// - (17.12 evening) an armed SOL coin's caller first asks cut_blocks_refund: the vault keeps what it owes the platform
+///   beyond its wSOL above that floor too, else the refund is skipped ("cut") and fee_refund is not called.
 /// The refund is outside every trade's accounting: the trade's checks ran on the balances around the pump call, before
 /// it. It is counted only in Coin.total_fee_refunded, fee_refunds and last_refund_slot (the caller stores Coin).
 #[inline(never)]
@@ -2257,6 +2635,8 @@ fn fee_refund<'a>(
 /// Fuel does not count as the keeper being alive (keeper_alive): a heart that only fuels does not keep the fallback
 /// closed. It moves none of the coin's own market; the keeper rules R1-R5 bound the coin's trades, fuel has its own
 /// compiled bounds above.
+/// An armed coin (the cut): its value V is its pair tokens; fuel opens at q0, the sale must leave the vault at least
+/// what it owes (7140), and closes at q1. The lamports fuel brings are not V.
 #[inline(never)]
 fn fuel(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
     let p = ids::POOL_POS;
@@ -2305,6 +2685,10 @@ fn fuel(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     require!(amount > 0, HbError::ZeroAmount);
     let (vault_quote, vault_wsol) = (&rest[p.user_base as usize], &rest[p.user_quote as usize]);
     let q0 = token_amount_or_zero(vault_quote)?;
+    let armed = is_armed(&c, coin);
+    if armed {
+        cut_open(coin, q0)?;
+    }
     let p0 = price_q64(pp.rq, pp.rb)?;
     let ref0 = c.fuel_ref_q64;
     require!(amount as u128 * BPS <= q0 as u128 * abs::fuel::MAX_BPS as u128, HbError::FuelTooLarge);
@@ -2343,6 +2727,9 @@ fn fuel(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     }
     let q1 = token_amount_or_zero(vault_quote)?;
     require!(q1 < q0 && q0 - q1 <= amount, HbError::FuelProceedsTooLow);
+    if armed {
+        require!(q1 >= cut_owed(coin, 0)?, HbError::SpendIntoCut);
+    }
     let spent = (q0 - q1) as u128;
     let lam1 = vault.lamports();
     require!(lam1 >= rent_exempt(0)?, HbError::ReserveBreached);
@@ -2384,6 +2771,9 @@ fn fuel(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     msg!("hb:fuel sold={} proceeds={} credit={}", spent as u64, proceeds.min(u64::MAX as u128) as u64, credit as u64);
     fee_refund(program_id, &g, &mut c, coin, keeper, vault, Some(system), ixs_sysvar, slot, ts)?;
     c.store(&mut coin.try_borrow_mut_data()?);
+    if armed {
+        cut_close(coin, q1)?;
+    }
     Ok(())
 }
 
@@ -2412,14 +2802,27 @@ fn keeper_touch(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     let due = clock.slot >= c.last_keeper_slot.saturating_add(g.fallback_after_slots / 2);
     keeper_alive(&g, &mut c, clock.slot, now_ts(&clock));
     msg!("hb:keeper_touch");
+    // an armed SOL coin (the cut): the refund is the touch's only move of V (lamports), recorded (CoinCut::spend)
+    let mut spent: Option<u64> = None;
     if let (true, Some(vault)) = (due, a.get(3)) {
         if check_vault(program_id, &c, vault).is_ok() {
-            fee_refund(program_id, &g, &mut c, coin, caller, vault, a.get(4), trailing_ixs_sysvar(a), clock.slot, now_ts(&clock))?;
+            let armed = c.quote_is_sol == 1 && is_armed(&c, coin);
+            let hold = if armed { cut_owed(coin, g.fee_refund_lamports.min(abs::MAX_FEE_REFUND_LAMPORTS))? } else { 0 };
+            let lam0 = vault.lamports();
+            if hold == 0 || !cut_blocks_refund(&g, vault, hold)? {
+                fee_refund(program_id, &g, &mut c, coin, caller, vault, a.get(4), trailing_ixs_sysvar(a), clock.slot, now_ts(&clock))?;
+            }
+            if armed {
+                spent = Some(lam0.saturating_sub(vault.lamports()));
+            }
         } else {
             msg!("hb:fee_refund skip wrong vault");
         }
     }
     c.store(&mut coin.try_borrow_mut_data()?);
+    if let Some(x) = spent {
+        cut_spend(coin, x)?;
+    }
     Ok(())
 }
 
@@ -2528,6 +2931,9 @@ fn signer_cap() -> Result<u64, ProgramError> {
 /// - per coin and cluster-clock (UTC) day at most abs::signer::DAY_FLOATS caps (7134). The day only moves forward: a
 ///   clock that steps back keeps the stored day and its sum. Naming or clearing a signer does not reset it;
 /// - since the signer was last named or cleared at most abs::signer::GEN_FLOATS caps (7135).
+/// - (17.12 evening) an armed SOL coin (the cut): the vault's lamports above its floor after the fund cover what it owes
+///   the platform (7140). Its lamports are all it sees of V: the fund and the refund are recorded (CoinCut::spend). A
+///   pair coin's lamports are not its V: nothing.
 /// Then the System transfer vault -> signer (signed by the vault), the counters, an event, and the fee refund to the
 /// actor under every rule of fee_refund (a fund that leaves the vault at its floor skips it: "floor").
 /// Event: `Program data: ` + base64 of "hbS2" and 56 bytes: amount, the signer's lamports after, the vault's lamports
@@ -2566,6 +2972,11 @@ fn fund_signer(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> Pr
         floor = floor.saturating_add(g.rent_allowance.clamp(abs::MIN_RENT_ALLOWANCE, abs::MAX_RENT_ALLOWANCE));
     }
     require!(vault.lamports() >= floor.saturating_add(amount), HbError::SignerFundFloor);
+    let lam0 = vault.lamports();
+    let armed = c.quote_is_sol == 1 && is_armed(&c, coin);
+    if armed {
+        require!(lam0 - amount - floor >= cut_owed(coin, amount)?, HbError::SpendIntoCut);
+    }
     // the coin's cluster-clock day (forward only) and the current signer's lifetime
     let today = (ts / abs::signer::DAY_SECS).min(u32::MAX as u64) as u32;
     let (day, day_sum) = if today > s.signer_fund_day { (today, 0) } else { (s.signer_fund_day, s.signer_fund_day_sum) };
@@ -2589,9 +3000,365 @@ fn fund_signer(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> Pr
     solana_program::log::sol_log_data(&[b"hbS2", &ev]);
     msg!("hb:signer_fund {} day={} gen={}", amount, s.signer_fund_day_sum, s.signer_funded_gen);
     // the fee refund, to the actor, as after a trade (it reads the name from the account: unchanged by a fund)
-    fee_refund(program_id, &g, &mut c, coin, actor, vault, Some(system), trailing_ixs_sysvar(a), slot, ts)?;
+    let hold = if armed { cut_owed(coin, amount.saturating_add(g.fee_refund_lamports.min(abs::MAX_FEE_REFUND_LAMPORTS)))? } else { 0 };
+    if hold == 0 || !cut_blocks_refund(&g, vault, hold)? {
+        fee_refund(program_id, &g, &mut c, coin, actor, vault, Some(system), trailing_ixs_sysvar(a), slot, ts)?;
+    }
     let mut d = coin.try_borrow_mut_data()?;
     c.store(&mut d);
     s.store(&mut d);
+    drop(d);
+    if armed {
+        cut_spend(coin, lam0.saturating_sub(vault.lamports()))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 19 fund_signer_token (keeper or the coin's signer)
+
+/// Accounts: 0 actor [s] (Global.keeper, or this coin's live signer), 1 global, 2 coin [w], 3 vault (it signs the
+///   token transfer inside; read-only is enough), 4 the vault's account of the quote [w] (= Coin.vault_quote), 5 the
+///   signer's account of the quote [w], 6 the quote mint (= Coin.quote_mint), 7 the quote's token program
+///   (= Coin.quote_program).
+/// Args: amount u64 (units of the quote token).
+/// A coin quoted in a Global-slot token (USDC / WBTC; quote_kind 0) holds its money in that token and its vault gets
+/// no lamports: fund_signer refuses it (7132), fuel refuses it (7117), and the fee refund finds nothing above its floor.
+/// This pays the coin's own signer, and no other address, in the coin's own quote token; the signer sells it for SOL
+/// itself, outside this program, to pay its network fees. Checks, in order:
+/// - top level (7051); no pause (7054); the actor signed (7052) and is an actor of this coin (7128); the coin has a live
+///   signer (7129);
+/// - the coin is quoted in a Global-slot token: not SOL, not a pump-coin pair, its quote mint on one of Global's slots
+///   and compiled in abs::signer_token::hold (7138);
+/// - the coin's vault (7004 / 7027), Coin.vault_quote (7006), the quote mint (7009) and its token program (7010); the
+///   signer's account: the associated address of Coin.signer for the quote mint and program, owned by that program,
+///   Initialized, of the quote mint, owner field Coin.signer (7130);
+/// - the public fallback is closed (7131: once it is open the vault's quote is for its buy-and-burn); amount > 0
+///   (7045); at most one payment per coin per slot, fund_signer's included (7136);
+/// - the signer holds at most abs::signer_token::hold of the token after it (7133);
+/// - per coin and cluster-clock (UTC) day at most DAY_HOLDS holds (7134), the day forward only; since the signer was
+///   last named or cleared at most GEN_HOLDS holds (7135). The record is fund_signer's (Coin 968..1008), in units of
+///   the quote: fund_signer refuses every coin this instruction takes, so the two never count into the same fields;
+/// - (17.12 evening) an armed coin (the cut): open at the vault's balance v0; v0 - amount covers what it owes (7140);
+///   closed at v1 (the payment is the program's own move, never counted).
+/// Then Token transfer_checked vault account -> signer account (signed by the vault), the vault's account as it was
+/// (check_vault_token_after), exactly `amount` moved on both sides (7034), the counters and an event. No fee refund:
+/// the vault of such a coin holds only pump's rent money in lamports. It does not count as the keeper being alive.
+/// Event: `Program data: ` + base64 of "hbS3" and 56 bytes: amount, the signer's balance of the token after, the
+/// vault's after, the day's sum, the generation's sum, the coin's total (u64 each), day u32, the number of payments u32.
+#[inline(never)]
+fn fund_signer_token(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
+    let a = accs(accounts, 8)?;
+    let (actor, global, coin, vault, vault_quote, signer_quote, quote_mint, quote_prog) = (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]);
+    let mut r = R::new(args);
+    let amount = r.u64()?;
+    require!(r.done(), HbError::InvalidInstruction);
+    require!(get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT, HbError::NotTopLevel);
+    let g = load_global(program_id, global)?;
+    let c = load_coin(program_id, coin)?;
+    let mut s = CoinSigner::load(&coin.try_borrow_data()?)?;
+    let clock = Clock::get()?;
+    let (slot, ts) = (clock.slot, now_ts(&clock));
+    check_not_paused(&g, ts)?;
+    require!(actor.is_signer, HbError::MissingSignature);
+    require!(is_actor(&g, coin, actor), HbError::SignerFundActorOnly);
+    require!(signer_live(&g, &s), HbError::NoLiveSigner);
+    // only a coin quoted in a Global-slot token; SOL and pump-coin pairs are fund_signer's (lamports)
+    let hold = abs::signer_token::hold(&c.quote_mint).filter(|_| c.quote_is_sol == 0 && c.quote_kind == 0 && g.quote(&c.quote_mint).is_some());
+    let hold = hold.ok_or(HbError::SignerTokenFundNotSlotCoin)?;
+    check_vault(program_id, &c, vault)?;
+    require!(*vault_quote.key == c.vault_quote, HbError::WrongVaultQuoteAccount);
+    require!(*quote_mint.key == c.quote_mint, HbError::WrongMint);
+    require!(*quote_prog.key == c.quote_program && *quote_mint.owner == c.quote_program, HbError::WrongProgramId);
+    let (sq, _) = ata_address(&s.signer, &c.quote_mint, &c.quote_program);
+    let account_ok = *signer_quote.key == sq && *signer_quote.owner == c.quote_program && {
+        let d = signer_quote.try_borrow_data()?;
+        d.len() >= token_layout::BASE_LEN
+            && key_at(&d, token_layout::MINT)? == c.quote_mint
+            && key_at(&d, token_layout::OWNER)? == s.signer
+            && d[token_layout::STATE] == token_layout::STATE_INITIALIZED
+    };
+    require!(account_ok, HbError::WrongSignerAccount);
+    require!(!fallback_is_open(&g, &c, slot, ts), HbError::SignerFundFallbackOpen);
+    require!(amount > 0, HbError::ZeroAmount);
+    require!(s.signer_funds == 0 || slot > s.last_signer_fund_slot, HbError::SignerFundTooSoon);
+    let (v0, s0) = (token_amount_or_zero(vault_quote)?, token_amount_or_zero(signer_quote)?);
+    require!(s0.saturating_add(amount) <= hold, HbError::SignerFloatOutOfRange);
+    let today = (ts / abs::signer::DAY_SECS).min(u32::MAX as u64) as u32;
+    let (day, day_sum) = if today > s.signer_fund_day { (today, 0) } else { (s.signer_fund_day, s.signer_fund_day_sum) };
+    require!(day_sum.saturating_add(amount) <= hold.saturating_mul(abs::signer_token::DAY_HOLDS), HbError::SignerFundDayCap);
+    require!(s.signer_funded_gen.saturating_add(amount) <= hold.saturating_mul(abs::signer_token::GEN_HOLDS), HbError::SignerFundGenCap);
+    let armed = is_armed(&c, coin);
+    if armed {
+        cut_open(coin, v0)?;
+        require!(v0.saturating_sub(amount) >= cut_owed(coin, 0)?, HbError::SpendIntoCut);
+    }
+    // the transfer, signed by the vault
+    let snap = token_snap(vault_quote)?;
+    let decimals = *quote_mint.try_borrow_data()?.get(44).ok_or(HbError::BadAccountData)?;
+    let bump = [c.vault_bump];
+    let mint = c.mint;
+    token_transfer_checked(quote_prog, vault_quote, quote_mint, signer_quote, vault, amount, decimals, &vault_seeds(&mint, &bump))?;
+    // after: the vault's account as it was, and exactly `amount` moved on both sides (a token with a fee or a hook
+    // would differ; neither compiled mint has one)
+    check_vault_token_after(vault_quote, &snap, &c.quote_mint, vault.key, &c.quote_program)?;
+    let (v1, s1) = (token_amount_or_zero(vault_quote)?, token_amount_or_zero(signer_quote)?);
+    require!(v0.checked_sub(amount) == Some(v1) && s0.checked_add(amount) == Some(s1), HbError::ConservationBroken);
+    s.signer_fund_day = day;
+    s.signer_fund_day_sum = day_sum.saturating_add(amount);
+    s.signer_funded_gen = s.signer_funded_gen.saturating_add(amount);
+    s.signer_funded_total = s.signer_funded_total.saturating_add(amount);
+    s.signer_funds = s.signer_funds.saturating_add(1);
+    s.last_signer_fund_slot = slot;
+    let mut ev = [0u8; 56];
+    for (i, v) in [amount, s1, v1, s.signer_fund_day_sum, s.signer_funded_gen, s.signer_funded_total].iter().enumerate() {
+        ev[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    ev[48..52].copy_from_slice(&day.to_le_bytes());
+    ev[52..56].copy_from_slice(&s.signer_funds.to_le_bytes());
+    solana_program::log::sol_log_data(&[b"hbS3", &ev]);
+    msg!("hb:signer_fund_token {} day={} gen={}", amount, s.signer_fund_day_sum, s.signer_funded_gen);
+    // the records only (Coin 920..1008, and an armed coin's cut at 1008..1064): nothing else of Coin is written
+    s.store(&mut coin.try_borrow_mut_data()?);
+    if armed {
+        cut_close(coin, v1)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 20 settle_cut (anyone)
+
+/// Why the cut's token payment cannot run now (None = it can): `x` units from the vault's quote account (`src`) to the
+/// platform's associated account of the quote (`dst`, key checked by the caller). Every cause a token transfer could
+/// fail on is checked here, so a settle riding in the heart's transaction never fails it (design check 17.12, caution 4):
+/// nothing to pay; an account passed read-only; the vault's account missing, not the quote program's, or frozen; the
+/// platform's account missing (3CEW must open it once), not the quote program's, of another mint or owner, frozen, or a
+/// Token-2022 account that requires a memo on incoming transfers (extension 8, MemoTransfer).
+fn cut_token_skip(src: &AccountInfo, dst: &AccountInfo, c: &Coin, platform: &Pubkey, x: u64) -> Option<&'static str> {
+    if x == 0 {
+        return Some("nothing");
+    }
+    if !src.is_writable || !dst.is_writable {
+        return Some("read-only");
+    }
+    let ok_src = *src.owner == c.quote_program
+        && src.try_borrow_data().map(|d| d.len() >= token_layout::BASE_LEN && d[token_layout::STATE] == token_layout::STATE_INITIALIZED).unwrap_or(false);
+    if !ok_src {
+        return Some("vault account");
+    }
+    if is_uncreated(dst) || *dst.owner != c.quote_program {
+        return Some("no platform account");
+    }
+    let Ok(d) = dst.try_borrow_data() else { return Some("platform account") };
+    if d.len() < token_layout::BASE_LEN
+        || d[0..32] != *c.quote_mint.as_ref()
+        || d[32..64] != *platform.as_ref()
+        || d[token_layout::STATE] != token_layout::STATE_INITIALIZED
+    {
+        return Some("platform account");
+    }
+    // Token-2022 extensions (account type 2 at byte 165, then TLV entries): MemoTransfer (8) with its flag set
+    if d.len() > 166 && d[165] == 2 {
+        let mut o = 166usize;
+        while o + 4 <= d.len() {
+            let t = u16::from_le_bytes([d[o], d[o + 1]]);
+            let l = u16::from_le_bytes([d[o + 2], d[o + 3]]) as usize;
+            if t == 0 {
+                break;
+            }
+            if t == 8 && l >= 1 && d.get(o + 4).copied().unwrap_or(0) != 0 {
+                return Some("platform account requires a memo");
+            }
+            o += 4 + l;
+        }
+    }
+    None
+}
+
+/// Accounts: 0 caller (anyone; a signer only for the fee refund), 1 global, 2 coin [w], 3 vault [w], 4 Coin.vault_quote
+///   [w] (may not exist yet: a SOL coin on its curve), 5 platform [w] (= Global.burner, else 7061), 6 the platform's
+///   account of the quote [w] (= ATA(Global.burner, Coin.quote_mint, Coin.quote_program), else 7061; may not exist),
+///   7 the quote mint (= Coin.quote_mint, 7009), 8 the quote's token program (= Coin.quote_program, 7010), 9 System
+///   (7010), 10 (optional) the instructions sysvar LAST: the fee refund to account 0 (tag 20 in REFUND_TAGS).
+/// Data: [20], nothing else (7000).
+/// An armed coin (CoinCut mode 1, else 7139; Coin read-only: 7142) pays Global.burner what it owes the platform:
+/// open (V now, so what reached the vault since the last count is counted), owed = floor(cut_in x num / den) - paid,
+/// then
+/// - a SOL coin: lamports above the vault's floor (rent-exempt(0) + RESERVE_LAMPORTS) first, by a System transfer the
+///   vault signs, then wSOL from the vault's wSOL account into the platform's wSOL account (transfer_checked);
+/// - a token coin (a pump-coin pair, USDC, WBTC): the quote token, down to 0 if all of it is owed (transfer_checked),
+///   exactly that much moved on both sides (7034, as tag 19).
+/// A payment whose condition is not met (nothing above the floor; the platform's account missing, frozen, of another
+/// owner or mint, or requiring a memo; the vault's account frozen; an account passed read-only) is skipped and logged
+/// ("hb:cut skip ..."), never an error: a settle riding in the heart's transaction never fails it, and what is not paid
+/// stays owed and held (the spends' 7140, the refund's "cut"). While a pause runs nothing moves and nothing is written
+/// ("hb:cut paused", Ok).
+/// Then paid, the slot of the payment and the count of payments; an event; the fee refund to account 0 when it signed,
+/// is an actor of the coin and something was paid; close (V now).
+/// Event `Program data: ` + base64 of "hbC1" and 64 bytes (when something was owed): owed before, paid in lamports,
+/// paid in the token, cut_in, paid in all, V after (u64 each), slot u64, the number of payments u32, mode u8, 3 zero
+/// bytes.
+#[inline(never)]
+fn settle_cut(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
+    require!(args.is_empty(), HbError::InvalidInstruction);
+    let a = accs(accounts, 10)?;
+    let (caller, global, coin, vault, vault_quote) = (&a[0], &a[1], &a[2], &a[3], &a[4]);
+    let (platform, platform_quote, quote_mint, quote_prog, system) = (&a[5], &a[6], &a[7], &a[8], &a[9]);
+    let g = load_global(program_id, global)?;
+    let mut c = load_coin(program_id, coin)?;
+    let mut k = CoinCut::load(&coin.try_borrow_data()?)?;
+    require!(c.legacy == 0 && k.mode == CUT_VAULT, HbError::CutNotArmed);
+    require!(coin.is_writable, HbError::CutRecordReadOnly);
+    check_vault(program_id, &c, vault)?;
+    require!(*vault_quote.key == c.vault_quote, HbError::WrongVaultQuoteAccount);
+    require!(*quote_mint.key == c.quote_mint, HbError::WrongMint);
+    require!(*quote_prog.key == c.quote_program && *system.key == SYSTEM, HbError::WrongProgramId);
+    require!(*platform.key == g.burner, HbError::WrongPayoutAccount);
+    require!(*platform_quote.key == ata_address(&g.burner, &c.quote_mint, &c.quote_program).0, HbError::WrongPayoutAccount);
+    let clock = Clock::get()?;
+    let (slot, ts) = (clock.slot, now_ts(&clock));
+    if ts < g.pause_until_ts {
+        msg!("hb:cut paused");
+        return Ok(());
+    }
+    let sol = c.quote_is_sol == 1;
+    let floor = vault_floor()?;
+    let q0 = token_amount_or_zero(vault_quote)?;
+    k.open(if sol { vault.lamports().saturating_add(q0) } else { q0 });
+    let owed = k.owed();
+    let (mut paid_l, mut paid_t) = (0u64, 0u64);
+    let bump = [c.vault_bump];
+    let mint_key = c.mint;
+    let seeds = vault_seeds(&mint_key, &bump);
+    if owed > 0 && sol {
+        let x = owed.min(vault.lamports().saturating_sub(floor));
+        if x == 0 {
+            msg!("hb:cut skip lamports floor");
+        } else if !vault.is_writable || !platform.is_writable || platform.lamports().saturating_add(x) < rent_exempt(platform.data_len())? {
+            msg!("hb:cut skip lamports platform");
+        } else {
+            system_transfer_signed(system, vault, platform, x, &[&seeds])?;
+            paid_l = x;
+        }
+    }
+    let rest = owed - paid_l;
+    if rest > 0 {
+        let x = rest.min(q0);
+        match cut_token_skip(vault_quote, platform_quote, &c, &g.burner, x) {
+            Some(why) => msg!("hb:cut skip token {}", why),
+            None => {
+                let snap = token_snap(vault_quote)?;
+                let decimals = *quote_mint.try_borrow_data()?.get(44).ok_or(HbError::BadAccountData)?;
+                let d0 = token_amount_or_zero(platform_quote)?;
+                token_transfer_checked(quote_prog, vault_quote, quote_mint, platform_quote, vault, x, decimals, &seeds)?;
+                check_vault_token_after(vault_quote, &snap, &c.quote_mint, vault.key, &c.quote_program)?;
+                let (v1, d1) = (token_amount_or_zero(vault_quote)?, token_amount_or_zero(platform_quote)?);
+                require!(v1 == q0 - x && d0.checked_add(x) == Some(d1), HbError::ConservationBroken);
+                paid_t = x;
+            }
+        }
+    }
+    let paid = paid_l + paid_t;
+    if paid > 0 {
+        k.paid = k.paid.saturating_add(paid);
+        k.last_slot = slot;
+        k.settles = k.settles.saturating_add(1);
+    }
+    // the fee refund, only for a settle that paid something
+    let q1 = token_amount_or_zero(vault_quote)?;
+    let refunded = if paid > 0 {
+        let hold = if sol { k.owed().saturating_sub(q1) } else { 0 };
+        if hold > 0 && cut_blocks_refund(&g, vault, hold)? { 0 } else { fee_refund(program_id, &g, &mut c, coin, caller, vault, Some(system), trailing_ixs_sysvar(a), slot, ts)? }
+    } else {
+        0
+    };
+    let v1 = if sol { vault.lamports().saturating_add(q1) } else { q1 };
+    k.close(v1);
+    if owed > 0 {
+        let mut ev = [0u8; 64];
+        for (i, v) in [owed, paid_l, paid_t, k.cut_in, k.paid, v1, slot].iter().enumerate() {
+            ev[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        ev[56..60].copy_from_slice(&k.settles.to_le_bytes());
+        ev[60] = k.mode;
+        solana_program::log::sol_log_data(&[b"hbC1", &ev]);
+        msg!("hb:cut owed={} paid={} token={}", owed, paid_l, paid_t);
+    } else {
+        msg!("hb:cut nothing due");
+    }
+    let mut d = coin.try_borrow_mut_data()?;
+    if refunded > 0 {
+        c.store(&mut d);
+    }
+    k.store(&mut d);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 21 arm_cut (config_admin)
+
+/// Accounts: 0 config_admin [s], 1 global, 2 coin [w], 3 vault, 4 Coin.vault_quote, 5 the mint's sharing config.
+/// Data: [21], nothing else (7000).
+/// Arms the cut of a coin registered at 9 500 / 10 000 before the cut existed (its record is mode 0: it behaves as
+/// before, uncut). Checks: config_admin signed (7052 / 7015); the coin is not legacy and its vault holds 9 500 or 10 000
+/// bps (7139); its record is mode 0 (7013); Coin writable (7142); the vault (7004 / 7027) and Coin.vault_quote (7006);
+/// the sharing config is pump-fees' PDA of the mint, active, admin revoked (7024 / 7079 / 7025) and lists the vault
+/// once with Coin.vault_share_bps (7026); the burner's own share there (summed) gives num (cut_num, 7026).
+/// What is counted (design check 17.12, must-fix 3): cut_in = pre = what the vault holds above what its sales brought:
+/// a SOL coin V - floor - Coin.total_sell_quote, a token coin V - Coin.total_sell_quote (0 at least). Only sales bring
+/// quote into V; buys, burns, fallback buys, fuel, refunds and signer funds only take it out. So proceeds are never
+/// counted as fees, and a coin that only had fallback buys before it was armed still pays the cut on what it holds.
+/// seen = V. Not refused by a pause. Event hbC0 (flags bit 0 set).
+#[inline(never)]
+fn arm_cut(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
+    require!(args.is_empty(), HbError::InvalidInstruction);
+    let a = accs(accounts, 6)?;
+    let (admin, global, coin, vault, vault_quote, sharing) = (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]);
+    let g = load_global(program_id, global)?;
+    require!(admin.is_signer, HbError::MissingSignature);
+    require!(g.config_admin != Pubkey::default() && *admin.key == g.config_admin, HbError::NotAdmin);
+    let c = load_coin(program_id, coin)?;
+    require!(
+        c.legacy == 0 && (c.vault_share_bps == OUTSIDE_VAULT_SHARE_BPS || c.vault_share_bps == OUTSIDE_SOLE_SHARE_BPS),
+        HbError::CutNotArmed
+    );
+    let mut k = CoinCut::load(&coin.try_borrow_data()?)?;
+    require!(k.mode == CUT_NONE, HbError::AlreadyInitialized);
+    require!(coin.is_writable, HbError::CutRecordReadOnly);
+    check_vault(program_id, &c, vault)?;
+    require!(*vault_quote.key == c.vault_quote, HbError::WrongVaultQuoteAccount);
+    let burner_sum = {
+        let (sh_pda, _) = Pubkey::find_program_address(&[b"sharing-config", c.mint.as_ref()], &PUMP_FEES);
+        require!(sh_pda == *sharing.key && *sharing.owner == PUMP_FEES, HbError::WrongSharingConfig);
+        use crate::ids::sharing_layout as S;
+        let sd = sharing.try_borrow_data()?;
+        require!(sd.len() >= S::SHAREHOLDERS && sd[0..8] == DISC_SHARING_CONFIG, HbError::WrongSharingConfig);
+        require!(key_at(&sd, S::MINT)? == c.mint, HbError::WrongSharingConfig);
+        require!(sd[S::STATUS] == S::STATUS_ACTIVE, HbError::SharingConfigNotActive);
+        require!(sd[S::ADMIN_REVOKED] == 1, HbError::SharingAdminNotRevoked);
+        let n = u32::from_le_bytes(sd[S::SHAREHOLDERS_LEN..S::SHAREHOLDERS].try_into().unwrap()) as usize;
+        require!(n >= 1 && sd.len() >= S::SHAREHOLDERS + n * S::SHAREHOLDER_SIZE, HbError::SharesMismatch);
+        let (mut vault_seen, mut vault_bps, mut burner_sum) = (0u32, 0u16, 0u32);
+        for i in 0..n {
+            let o = S::SHAREHOLDERS + i * S::SHAREHOLDER_SIZE;
+            let key = key_at(&sd, o)?;
+            let bps = u16::from_le_bytes(sd[o + 32..o + 34].try_into().unwrap());
+            if key == *vault.key {
+                vault_seen += 1;
+                vault_bps = bps;
+            } else if key == g.burner {
+                burner_sum += bps as u32;
+            }
+        }
+        require!(vault_seen == 1 && vault_bps == c.vault_share_bps, HbError::SharesMismatch);
+        burner_sum
+    };
+    let num = cut_num(c.vault_share_bps, burner_sum)?;
+    let v = vault_value(&c, vault, vault_quote)?;
+    let held = if c.quote_is_sol == 1 { v.saturating_sub(vault_floor()?) } else { v };
+    let pre = held.saturating_sub(c.total_sell_quote);
+    let slot = Clock::get()?.slot;
+    k = CoinCut { mode: CUT_VAULT, flags: CUT_FLAG_ARMED_LATE, num, den: c.vault_share_bps, seen: v, cut_in: pre, paid: 0, pre, last_slot: 0, settles: 0 };
+    k.store(&mut coin.try_borrow_mut_data()?);
+    armed_event(&k, slot);
+    msg!("hb:arm_cut {} num={} den={} pre={} seen={}", c.mint, num, c.vault_share_bps, pre, v);
     Ok(())
 }

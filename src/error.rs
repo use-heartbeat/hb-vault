@@ -1,7 +1,7 @@
 //! Every check in hb_vault fails with its own named error. Codes start at 7000 so they do not collide with
 //! pump's (6000-6199) or with the runtime's built-in errors in a transaction log.
 //! Codes 7033, 7064, 7066, 7071, 7090, 7091, 7092, 7100 and 7102 are retired and stay reserved (not reused).
-//! 7018, 7049, 7099 and 7113 are defined but never raised in this version; their numbers stay reserved too.
+//! 7018, 7049, 7075, 7099 and 7113 are defined but never raised in this version; their numbers stay reserved too.
 //! Since the per-coin signer (16.12.2026), the "keeper only" errors 7016, 7093, 7105 and 7124 keep their names; they
 //! now mean "neither the keeper nor this coin's live signer" (processor::is_actor).
 use solana_program::program_error::ProgramError;
@@ -29,9 +29,13 @@ pub enum HbError {
     NotKeeperAndFallbackClosed = 7016,
     ValueOutOfBounds = 7017,
     RegistrationPaused = 7018, // not raised in this version
+    /// register_coin / register_legacy: the coin's mint is owned by neither SPL Token nor Token-2022, or account 11 is not
+    /// the mint's owner (17.12.2026: SPL-Token coins are taken; the name is kept)
     MintNotToken2022 = 7019,
     WrongCurve = 7020,
     CreatorNotSharingConfig = 7021,
+    /// register_coin / register_legacy: a mayhem or cashback coin, or (17.12.2026) an SPL-Token coin whose mint is not
+    /// initialized or still has a mint or a freeze authority
     UnsupportedCoin = 7022,
     QuoteNotAllowed = 7023,
     WrongSharingConfig = 7024,
@@ -107,7 +111,8 @@ pub enum HbError {
     /// listed fee recipient's of the quote mint
     ForeignMarketAccount = 7074,
     // ---- legacy wallets and registration
-    /// a classic SPL-Token mint (pump create v1): trade, burn and the compiled pump positions are Token-2022 only
+    /// Not raised since 17.12.2026 (SPL-Token coins are taken: the coin's token program is its mint's owner, read at
+    /// every use). The number stays reserved.
     SplTokenCoinNotSupported = 7075,
     /// register_legacy: the legacy wallet holds no share (bps > 0) in the mint's pump sharing config
     LegacyWalletNotShareholder = 7076,
@@ -210,8 +215,9 @@ pub enum HbError {
     /// (owner, discriminator, base mint = the quote, quote mint = WSOL, not mayhem / cashback, a positive price)
     QuoteMarketMissing = 7115,
     /// register_coin / register_legacy (pair rule): the coin's curve is shorter than ids::curve_layout::PAIR_MIN_LEN,
-    /// its depth is not 1, its initial virtual quote reserves are 0, or on a curve that is not complete
-    /// virtual quote != initial + real quote (a moved pump field fails closed)
+    /// its depth is above 1 (17.12.2026: depth 0, a pair from pump's QuoteControl list, is taken), its initial virtual
+    /// quote reserves are 0, or on a curve that is not complete virtual quote != initial + real quote (a moved pump
+    /// field fails closed)
     QuoteScaleUnreadable = 7116,
     /// fuel on a coin that is not quoted in a pump coin (SOL coins and Global-slot coins)
     FuelNotPairCoin = 7117,
@@ -230,7 +236,9 @@ pub enum HbError {
     FuelForeignAccount = 7122,
     /// register_coin / register_legacy (pair rule): the curve's initial virtual quote reserves (the coin's quote_scale,
     /// the value of 30 SOL in the pair at create) lie more than abs::QUOTE_SCALE_BAND times away from 30 SOL at the
-    /// pair pool's spot now
+    /// pair pool's spot now, and neither Global.keeper nor Global.config_admin signed the registration (17.12.2026: with
+    /// one of them signing, the value is clamped into the band instead; register_legacy, which config_admin signs,
+    /// always clamps)
     QuoteScaleOutOfBand = 7123,
     /// fuel signed by anyone but Global.keeper or the coin's live signer (since the per-coin signer: "an actor")
     FuelKeeperOnly = 7124,
@@ -256,17 +264,37 @@ pub enum HbError {
     /// coin quoted in a token), or the coin is quoted in a Global-slot token (USDC / WBTC: no lamport source)
     SignerFundFloor = 7132,
     /// fund_signer would leave the signer under rent-exempt(0) or over the cap (abs::signer: its own rent + the rent
-    /// of a wSOL account + FLOAT_EXTRA)
+    /// of a wSOL account + FLOAT_EXTRA); fund_signer_token would leave the signer holding more of the token than
+    /// abs::signer_token::hold
     SignerFloatOutOfRange = 7133,
-    /// fund_signer over abs::signer::DAY_FLOATS caps in the coin's cluster-clock (UTC) day
+    /// fund_signer over abs::signer::DAY_FLOATS caps in the coin's cluster-clock (UTC) day; fund_signer_token over
+    /// abs::signer_token::DAY_HOLDS holds
     SignerFundDayCap = 7134,
-    /// fund_signer over abs::signer::GEN_FLOATS caps since the coin's signer was last named or cleared
+    /// fund_signer over abs::signer::GEN_FLOATS caps since the coin's signer was last named or cleared;
+    /// fund_signer_token over abs::signer_token::GEN_HOLDS holds
     SignerFundGenCap = 7135,
-    /// a second fund_signer of the coin in the same slot
+    /// a second fund_signer or fund_signer_token of the coin in the same slot
     SignerFundTooSoon = 7136,
     /// set_coin_signer op 1 with the optional epoch argument: it is not Global.signer_epoch (the sender derived the key
     /// for an epoch that has since been ended by set_global kind 0 / 14; naming it would bring an ended key back)
     SignerEpochMismatch = 7137,
+    /// fund_signer_token (tag 19) on a coin that is not quoted in a Global-slot token: SOL, a pump-coin pair (they
+    /// have fund_signer), or a quote mint with no compiled cap (abs::signer_token::hold) or on none of Global's slots
+    SignerTokenFundNotSlotCoin = 7138,
+    // ---- the platform's cut (17.12.2026, UPGRADE_ALL_COINS.md section 2)
+    /// settle_cut on a coin with no cut (a 7 500 coin, a legacy coin, or a 9 500 / 10 000 coin registered before the
+    /// upgrade and not armed yet); arm_cut on a coin that cannot have one (legacy, or a vault share other than 9 500 /
+    /// 10 000)
+    CutNotArmed = 7139,
+    /// a trade (keeper or fallback, buy, or a sell that lowers what settle_cut could pay), fuel, fund_signer or
+    /// fund_signer_token that would leave the vault able to pay less than it owes the platform
+    SpendIntoCut = 7140,
+    /// register_legacy in exact mode: platform_bps is not 0, the wallet's share in the sharing config is not the one
+    /// given, or the share given is outside 5 000..=10 000
+    LegacyShareMismatch = 7141,
+    /// settle_cut, arm_cut, or sweep_legacy / deposit_legacy of a legacy coin in exact mode, with Coin passed read-only
+    /// (the cut record must be written every time; design check 17.12, must-fix 6)
+    CutRecordReadOnly = 7142,
 }
 
 impl From<HbError> for ProgramError {
