@@ -6,17 +6,39 @@
 //!  14 recentre_pool   (anyone: re-pin sigma within abs::RECENTRE_BAND_BPS, LP rounding drift; any parseable sigma
 //!                     when no pin is stored or the fallback is open)
 //!  15 keeper_touch    (keeper: resets the fallback clock, moves no money)
+//!  16 fuel            (keeper, paired coins: sells a bounded amount of the vault's pair token in that token's canonical
+//!                     PumpSwap pool against WSOL, into the vault's lamports, to pay its own fee refunds and rent)
+//!  17 set_coin_signer (keeper or config_admin: names or clears the coin's own signer, Coin.signer; moves no money;
+//!                     clearing always lands, also during a pause)
+//!  18 fund_signer     (keeper or the coin's live signer: the vault pays its own coin's signer a bounded amount of SOL
+//!                     for network fees)
+//! Who pays (16.12.2026): no instruction needs the keeper's lamports. register_coin takes any payer (the coin's own
+//! signer, funded by the launcher's deposit, pays it and is named in the same transaction with the keeper co-signing
+//! as the authority of tag 17 only); the keeper may hold 0 lamports and co-sign: a refund aimed at an account that
+//! would stay under its rent-exempt minimum is skipped ("keeper rent"), never an error.
 //!   Tag 8 is unused and returns InvalidInstruction.
-//! A keeper trade is held only by custody: the pinned pump market and its compiled account positions, top-level only,
-//! the vault's state and balances checked around the pump call, and the compiled lamport floor. The fallback (a
-//! keyless caller once the keeper is silent) keeps its own compiled bounds.
+//! The coin's signer (16.12.2026): each coin may name one key of its own (Coin.signer, set by the keeper or
+//! config_admin). While its Coin.signer_epoch equals Global.signer_epoch it may do on THAT coin what the keeper does on
+//! every coin: trade as the keeper (custody + R1-R5), burn, wrap down to the floor, keeper_touch, fuel, carry the fee
+//! refund (paid to it), fund itself. It cannot name or clear any signer, touch another coin, or call set_global.
+//! "Keeper" in the comments below means an actor of the coin (is_actor): Global.keeper or that coin's live signer.
+//! A keeper trade is held by custody (the pinned pump market and its compiled account positions, top-level only, the
+//! vault's state and balances checked around the pump call, the compiled lamport floor) and by the keeper rules R1-R5
+//! (rules.rs: its price against the market's spot, the vault's own price move and trade count per slot, its stake
+//! against an earlier-slot reference, its volume per minute). The fallback (a keyless caller once the keeper is silent)
+//! keeps its own compiled bounds.
 //! No instruction takes a destination for money. The vault (PDA ["vault", mint], System-owned, no data) signs only
 //! inside: the allowlisted pump / PumpSwap trade, a Token-2022 burn from its own token account, a System
-//! transfer into its own wSOL account (wrap), and the fee refund: a System transfer of at most
-//! Global.fee_refund_lamports (<= abs::MAX_FEE_REFUND_LAMPORTS) to the keeper that signed this instruction, at most once
+//! transfer into its own wSOL account (wrap), fuel (a paired coin's vault sells its pair token in that token's
+//! canonical PumpSwap pool against WSOL: it creates and closes its own wSOL account, every lamport back to itself), the
+//! fee refund: a System transfer of at most
+//! Global.fee_refund_lamports (<= abs::MAX_FEE_REFUND_LAMPORTS) to the actor (the keeper, or the coin's live signer)
+//! that signed this instruction, at most once
 //! per coin per slot and once per transaction (top level, the instructions sysvar as the last account, one coin per
-//! transaction), only at the end of a keeper trade, burn, wrap, migrate_venue or due keeper_touch of that coin, and
-//! not below the vault's floor (fee_refund). When a condition is not met the refund is skipped; it is not an error.
+//! transaction), only at the end of a keeper trade, burn, wrap, migrate_venue, sweep_legacy, fuel, fund_signer or due
+//! keeper_touch of that coin, and not below the vault's floor (fee_refund). When a condition is not met the refund is skipped; it is not
+//! an error. And fund_signer: a System transfer to Coin.signer (the coin's own signer, nothing else), within the caps of
+//! abs::signer, never below the vault's floor.
 use crate::{
     error::HbError,
     ids::{self, abs, *},
@@ -34,6 +56,7 @@ use solana_program::{
     program::invoke_signed,
     program_error::ProgramError,
     pubkey::Pubkey,
+    rent::Rent,
     sysvar::Sysvar,
 };
 
@@ -57,6 +80,9 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         13 => repin_pool(program_id, accounts),
         14 => recentre_pool(program_id, accounts),
         15 => keeper_touch(program_id, accounts),
+        16 => fuel(program_id, accounts, args),
+        17 => set_coin_signer(program_id, accounts, args),
+        18 => fund_signer(program_id, accounts, args),
         _ => Err(HbError::InvalidInstruction.into()),
     }
 }
@@ -174,8 +200,36 @@ enum Role {
     Fallback,
 }
 
-fn is_keeper(g: &Global, caller: &AccountInfo) -> bool {
-    g.keeper != Pubkey::default() && *caller.key == g.keeper
+/// The coin has a signer that may act now: one is named, it was named at Global's current signer_epoch (set_global
+/// kind 0 / 14 bump the epoch and so end every coin's signer at once), and the epoch is not saturated (at u32::MAX
+/// no coin's signer is live, so a bump there still ends them).
+fn signer_live(g: &Global, s: &CoinSigner) -> bool {
+    s.signer != Pubkey::default() && s.signer_epoch == g.signer_epoch && g.signer_epoch != u32::MAX
+}
+
+/// An actor of the coin: Global.keeper, or this coin's live signer. The six places that were the keeper's (trade's role,
+/// wrap's refund-buffer exemption, burn, the fee refund, fuel, keeper_touch) and fund_signer accept exactly these. No
+/// keeper means no actor at all, coin signers included: config_admin's set_global kind 0 with the default key cuts
+/// every hot key in one transaction. The caller's signature is checked by each caller.
+/// `coin` is the Coin account the handler has just loaded with load_coin (owner, PDA and discriminator checked). The
+/// keeper is recognised from Global alone; only for another caller are Coin.signer (920..952) and Coin.signer_epoch
+/// (952..956) read, straight from the account (signer_live's rule), so a keeper instruction costs what it did before.
+fn is_actor(g: &Global, coin: &AccountInfo, caller: &AccountInfo) -> bool {
+    if g.keeper == Pubkey::default() {
+        return false;
+    }
+    if *caller.key == g.keeper {
+        return true;
+    }
+    if g.signer_epoch == u32::MAX {
+        return false;
+    }
+    let Ok(d) = coin.try_borrow_data() else { return false };
+    let (o, e) = (COIN_SIGNER_OFFSET, COIN_SIGNER_OFFSET + 32);
+    match (d.get(o..e), d.get(e..e + 4)) {
+        (Some(k), Some(ep)) => k == caller.key.as_ref() && k != [0u8; 32] && ep == g.signer_epoch.to_le_bytes(),
+        _ => false,
+    }
 }
 
 /// The cluster clock in unix seconds, never below 0. Used for the pause and the fallback's clock.
@@ -189,9 +243,9 @@ fn check_not_paused(g: &Global, ts: u64) -> ProgramResult {
     Ok(())
 }
 
-fn role(g: &Global, c: &Coin, caller: &AccountInfo, slot: u64, ts: u64) -> Result<Role, ProgramError> {
+fn role(g: &Global, c: &Coin, coin: &AccountInfo, caller: &AccountInfo, slot: u64, ts: u64) -> Result<Role, ProgramError> {
     require!(caller.is_signer, HbError::MissingSignature);
-    if is_keeper(g, caller) {
+    if is_actor(g, coin, caller) {
         return Ok(Role::Keeper);
     }
     fallback_open(g, c, slot, ts)?;
@@ -200,9 +254,25 @@ fn role(g: &Global, c: &Coin, caller: &AccountInfo, slot: u64, ts: u64) -> Resul
 
 /// The keeper has been silent long enough for the fallback (role), whoever asks. Also read by recentre_pool.
 fn fallback_open(g: &Global, c: &Coin, slot: u64, ts: u64) -> ProgramResult {
+    if let Some(e) = fallback_closed_by(g, c, slot, ts) {
+        msg!("hb_vault: {:?}", e);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// fallback_open as a bool, logging nothing (fund_signer refuses while the fallback is open).
+fn fallback_is_open(g: &Global, c: &Coin, slot: u64, ts: u64) -> bool {
+    fallback_closed_by(g, c, slot, ts).is_none()
+}
+
+/// Why the fallback is still closed (None = open): 7016 NotKeeperAndFallbackClosed or 7094 FallbackClosedAfterPause.
+fn fallback_closed_by(g: &Global, c: &Coin, slot: u64, ts: u64) -> Option<HbError> {
     // `last_keeper_slot` moves on every keeper-signed trade (buy or sell, any size), keeper burn and keeper_touch, so
     // a keeper that only sells and burns does not open the fallback
-    require!(slot > c.last_keeper_slot.saturating_add(g.fallback_after_slots), HbError::NotKeeperAndFallbackClosed);
+    if slot <= c.last_keeper_slot.saturating_add(g.fallback_after_slots) {
+        return Some(HbError::NotKeeperAndFallbackClosed);
+    }
     // The fallback's clock does not run during a pause. The keeper cannot act while paused, so when any pause time
     // lies between the keeper's last action and now, the fallback also needs fallback_after_slots x
     // FALLBACK_PAUSE_MS_PER_SLOT ms of UNPAUSED clock time since that action: the paused seconds are skipped, not
@@ -214,9 +284,11 @@ fn fallback_open(g: &Global, c: &Coin, slot: u64, ts: u64) -> ProgramResult {
     if paused > 0 {
         let wait = g.fallback_after_slots.saturating_mul(abs::FALLBACK_PAUSE_MS_PER_SLOT) / 1_000;
         let unpaused = ts.saturating_sub(c.last_keeper_ts).saturating_sub(paused);
-        require!(unpaused >= wait, HbError::FallbackClosedAfterPause);
+        if unpaused < wait {
+            return Some(HbError::FallbackClosedAfterPause);
+        }
     }
-    Ok(())
+    None
 }
 
 /// Every paused second up to `ts`: the closed pauses (Global.paused_secs_closed) plus the part of the
@@ -293,9 +365,10 @@ fn poke_alone(program_id: &Pubkey, ixs: &AccountInfo) -> ProgramResult {
     Ok(())
 }
 
-/// The tags whose handler may pay the fee refund: trade, burn, wrap, migrate_venue, keeper_touch. Each names its Coin as
-/// account 2.
-const REFUND_TAGS: [u8; 5] = [3, 4, 5, 6, 15];
+/// The tags whose handler may pay the fee refund: trade, burn, wrap, migrate_venue, sweep_legacy, keeper_touch, fuel,
+/// fund_signer. Each names its Coin as account 2. set_coin_signer (17) moves no money and is not one of them: it
+/// neither pays nor blocks a refund in its transaction.
+const REFUND_TAGS: [u8; 8] = [3, 4, 5, 6, 12, 15, 16, 18];
 
 /// The instructions sysvar when it is passed as the LAST account of the instruction (the
 /// optional trailing account of every instruction that may pay the fee refund). Checked by key: no other account can
@@ -525,28 +598,53 @@ fn entry_positions_compiled(e: &AllowEntry) -> bool {
 /// pump's protocol fee recipient (`buyback`, validated by pump against its own admin-set list) is pinned: the vault and
 /// its two token accounts, the pinned market and its token accounts, the mint and quote mint, the token programs,
 /// System, the venue's global / fee config / event authority, the vault's volume accumulator and the program itself.
-/// Anywhere in the list (appended accounts included): no pump / PumpSwap-owned account except the pinned market, the
-/// venue's global and the vault's volume accumulator (so no other pool or curve); no token account outside the slots
-/// that take one (the two pinned base accounts; the two pinned quote accounts and pump's fee recipient, quote mint only:
-/// so no other pool's, coin's or keeper's token account); the vault and its two token accounts once each.
+/// Inside those positions: no pump / PumpSwap-owned account except the pinned market, the venue's global and the
+/// vault's volume accumulator; no token account outside the slots that take one (the two pinned base accounts; the two
+/// pinned quote accounts and pump's fee recipient, quote mint only). Accounts appended after them: check_appended.
 fn check_pump_accounts(c: &Coin, vault: &Pubkey, rest: &[AccountInfo]) -> ProgramResult {
-    let p = ids::venue_pos(c.venue);
-    require!(rest.len() >= p.len as usize, HbError::NotEnoughAccounts);
-    let key = |i: u8| *rest[i as usize].key;
-    let program = if c.venue == 0 { PUMP } else { PUMP_AMM };
-    // the money slots
     let (market, market_base, market_quote) = if c.venue == 0 {
         (c.curve, ata_address(&c.curve, &c.mint, &TOKEN_2022).0, ata_address(&c.curve, &c.quote_mint, &c.quote_program).0)
     } else {
         (c.pool, c.pool_base, c.pool_quote)
     };
+    let k = PumpKeys {
+        venue: c.venue, mint: c.mint, base_program: TOKEN_2022, quote_mint: c.quote_mint, quote_program: c.quote_program,
+        user_base: c.vault_base, user_quote: c.vault_quote, market, market_base, market_quote,
+    };
+    check_pump_keys(&k, vault, rest)
+}
+
+/// The keys one pump / PumpSwap trade of the vault must name at its venue's compiled positions: the coin's own trade
+/// (check_pump_accounts, from Coin) or fuel's sale of the pair token in the pair's pool (base = the pair, quote = WSOL,
+/// user base = vault_quote, user quote = the vault's wSOL account).
+struct PumpKeys {
+    venue: u8,
+    mint: Pubkey,
+    base_program: Pubkey,
+    quote_mint: Pubkey,
+    quote_program: Pubkey,
+    user_base: Pubkey,
+    user_quote: Pubkey,
+    market: Pubkey,
+    market_base: Pubkey,
+    market_quote: Pubkey,
+}
+
+/// check_pump_accounts for any key set (PumpKeys); the checks are listed there.
+#[inline(never)]
+fn check_pump_keys(c: &PumpKeys, vault: &Pubkey, rest: &[AccountInfo]) -> ProgramResult {
+    let p = ids::venue_pos(c.venue);
+    require!(rest.len() >= p.len as usize, HbError::NotEnoughAccounts);
+    let key = |i: u8| *rest[i as usize].key;
+    let program = if c.venue == 0 { PUMP } else { PUMP_AMM };
+    // the money slots
     require!(
         key(p.user) == *vault
-            && key(p.user_base) == c.vault_base
-            && key(p.user_quote) == c.vault_quote
-            && key(p.market) == market
-            && key(p.market_base) == market_base
-            && key(p.market_quote) == market_quote
+            && key(p.user_base) == c.user_base
+            && key(p.user_quote) == c.user_quote
+            && key(p.market) == c.market
+            && key(p.market_base) == c.market_base
+            && key(p.market_quote) == c.market_quote
             && key(p.mint) == c.mint,
         HbError::AccountIndexMismatch
     );
@@ -563,27 +661,29 @@ fn check_pump_accounts(c: &Coin, vault: &Pubkey, rest: &[AccountInfo]) -> Progra
             && key(p.event_authority) == event_authority
             && key(p.program) == program
             && key(p.system) == SYSTEM
-            && key(p.base_token_program) == TOKEN_2022
+            && key(p.base_token_program) == c.base_program
             && key(p.quote_token_program) == c.quote_program
             && key(p.quote_mint) == c.quote_mint
             && key(p.volume_acc) == volume_acc,
         HbError::WrongFixedAccount
     );
-    // the whole list, appended accounts included
+    let all = rest;
+    let rest = &all[..p.len as usize];
+    // the instruction's own positions (`rest` is cut to them, so at_pos holds for every account of this loop; the
+    // loop's code is the one of the build before appended accounts got their own rule, kept as it compiled)
     for (i, x) in rest.iter().enumerate() {
         let i8 = i as u8;
         let at_pos = i < p.len as usize;
         // the vault and its token accounts once each, in their own slots (the vault signs as `user` only)
         require!(*x.key != *vault || (at_pos && i8 == p.user), HbError::AccountIndexMismatch);
-        require!(x.key != &c.vault_base || (at_pos && i8 == p.user_base), HbError::AccountIndexMismatch);
-        require!(x.key != &c.vault_quote || (at_pos && i8 == p.user_quote), HbError::AccountIndexMismatch);
+        require!(x.key != &c.user_base || (at_pos && i8 == p.user_base), HbError::AccountIndexMismatch);
+        require!(x.key != &c.user_quote || (at_pos && i8 == p.user_quote), HbError::AccountIndexMismatch);
         // pump / PumpSwap accounts: only the pinned market, the venue's global and the vault's volume accumulator
         if *x.owner == PUMP || *x.owner == PUMP_AMM {
             require!(at_pos && (i8 == p.market || i8 == p.global || i8 == p.volume_acc), HbError::ForeignMarketAccount);
         }
         // token accounts: only in the slots that take them, and only of the slot's mint (base: the vault's and the
-        // market's base accounts; quote: the vault's, the market's and pump's fee recipient's). Any other token
-        // account, appended ones included (another pool's, another coin's, the keeper's), is refused.
+        // market's base accounts; quote: the vault's, the market's and pump's fee recipient's)
         if (*x.owner == SPL_TOKEN || *x.owner == TOKEN_2022) && x.key != &c.mint && x.key != &c.quote_mint {
             let d = x.try_borrow_data()?;
             // an SPL token account is 165 bytes; a Token-2022 one with extensions is longer, account type 2 at 165
@@ -602,13 +702,172 @@ fn check_pump_accounts(c: &Coin, vault: &Pubkey, rest: &[AccountInfo]) -> Progra
             }
         }
     }
+    // what follows them
+    if all.len() > p.len as usize {
+        check_appended(c.venue, vault, &c.mint, &c.quote_mint, &c.user_base, &c.user_quote, all)?;
+    }
     Ok(())
+}
+
+/// An SPL token account is 165 bytes; a Token-2022 one with extensions is longer, account type 2 at byte 165.
+fn is_token_account(owner: &Pubkey, d: &[u8]) -> bool {
+    d.len() == 165 || (*owner == TOKEN_2022 && d.len() > 165 && d[165] == 2)
+}
+
+/// True when the 32 bytes of `k` stand anywhere in `d` after its 8-byte discriminator. Used on the venue's global
+/// account (pump's Global, PumpSwap's GlobalConfig) to ask "did pump's admin write this key here": the fee
+/// recipients and authorities pump lists. Position-free on purpose: pump has grown both accounts several times.
+fn key_listed(d: &[u8], k: &Pubkey) -> bool {
+    let k = k.as_ref();
+    let mut i = 8usize;
+    while i + 32 <= d.len() {
+        if d[i] == k[0] && d[i..i + 32] == *k {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The address that collects the pinned market's creator fees (ids::SEED_CREATOR_VAULT_*), derived from the creator
+/// key the market itself holds. None when the market account is too short to hold one.
+fn creator_vault(venue: u8, market: &AccountInfo) -> Option<Pubkey> {
+    let d = market.try_borrow_data().ok()?;
+    let (off, seed, program) =
+        if venue == 0 { (curve_layout::CREATOR, SEED_CREATOR_VAULT_CURVE, PUMP) } else { (pool_layout::COIN_CREATOR, SEED_CREATOR_VAULT_POOL, PUMP_AMM) };
+    let creator = d.get(off..off + 32)?;
+    Some(Pubkey::find_program_address(&[seed, creator], &program).0)
+}
+
+/// The accounts a trade (or fuel) passes AFTER the 17 positions of pump's instruction. Pump reads its accounts by
+/// position and ignores what follows the ones an instruction declares (tests/append.rs proves it on the real programs),
+/// so today nothing is appended and this loop does not run. It exists for the day pump appends an account to an
+/// instruction the vault already calls, as it did to its first generation. In pump-sdk 4.3.1's IDLs pump's `buy`
+/// carries, after its `program` account, global_volume_accumulator, user_volume_accumulator (writable), fee_config and
+/// fee_program, and `sell` fee_config and fee_program; PumpSwap's `buy` / `sell` carry there coin_creator_vault_ata
+/// (a writable token account), coin_creator_vault_authority, the two accumulators (buy), fee_config and fee_program; the
+/// SDK passes two more after those: the read-only address ["bonding-curve-v2", mint] and a writable fee recipient.
+/// When pump does that to an instruction the vault calls, the heart passes the new account and no upgrade is needed.
+/// The vault's money is protected by the checks around the call (the vault's own balances before and after, the
+/// floor, R1-R5); this list only keeps accounts that could act as a second market or as a second account of the vault
+/// out of pump's reach. Kind by kind (the account types of the pump, PumpSwap and pump-fees IDLs):
+///
+/// - the vault, its two token accounts: never (7031). They sit once each in their own slots.
+/// - owned by pump or PumpSwap (both checked on both venues):
+///   - BondingCurve, Pool (the 8-byte type tag pump writes; any length, since pump has lengthened both accounts and
+///     a length would miss an older or a newer one): REFUSED, the coin's own included. These are the markets, the
+///     only pump accounts that price and hold a trade. pump's multi_hop_swap takes exactly these, with their token
+///     accounts, as its trailing accounts.
+///   - the venue's global and the vault's volume accumulator a second time: REFUSED (pinned accounts appear once).
+///   - any other account pump has typed (Global, GlobalConfig, GlobalVolumeAccumulator, UserVolumeAccumulator of any
+///     user, QuoteControl, and a type pump adds later): ALLOWED, read-only or writable. Only pump writes the data of an
+///     account it owns, so a non-zero type tag that is neither market's is pump's own statement that the account is
+///     something else. None of today's types holds tokens (a token balance needs a token account, see below) and none
+///     prices a trade. A writable flag lets pump change its own account, which anyone calling pump directly can also
+///     make it do; what such a change may cost the vault is lamports, and those are counted (rent_allowance, R1-R5).
+///     A market of a FUTURE type is not recognised here: its token accounts still are (below), and the vault's own
+///     numbers are checked around the call whatever pump did.
+///   - an account with no type (under 8 bytes, or 8 zero bytes: anyone can create one and assign it to pump):
+///     ALLOWED read-only, REFUSED writable (pump did not make it, and a writable one could be given any type inside
+///     the call).
+/// - owned by pump-fees (FeeConfig, SharingConfig, BuybackVault, DonationFeePda, FeeProgramGlobal, SocialFeePda and
+///   later types): ALLOWED. They hold fee rules and fee bookkeeping; none is a market and none holds the vault's or a
+///   market's tokens.
+/// - programs (pump-fees, or any executable), System-owned accounts (a wallet, or an address pump creates an account at
+///   in the call: the vault pays that rent inside rent_allowance) and accounts of any other program: ALLOWED, as before.
+/// - mints: ALLOWED, as before.
+/// - token accounts (SPL Token or Token-2022): REFUSED, except a fee recipient's: mint = the trade's quote mint (pump
+///   takes its fees in the quote) and the token owner is either 32 consecutive bytes of the venue's global account,
+///   at any offset after its type tag (pump's protocol and buyback fee recipients are written there; key_listed does
+///   not know pump's field boundaries, so a run of bytes that straddles two fields also matches; nobody holds a key
+///   for such an owner) or the address that collects this market's creator fees
+///   (creator_vault), and is not the vault, the market or the default key. So no token account of the vault, of the
+///   pinned market outside its slots, of another market, of another coin, of another coin's creator vault, of the
+///   keeper or of any wallet pump has not listed.
+///   Known refusals among what pump has appended before: the cashback accounts of PumpSwap's first buy / sell (a quote
+///   token account owned by the user's volume accumulator, and that accumulator a second time). Vault coins are never
+///   cashback coins (registration refuses them, 7022). A fee recipient pump lists somewhere else than the venue's
+///   global account is refused too. Either needs an upgrade.
+/// The same list is checked again after the call (trade, fuel): an address that was empty before and that pump made a
+/// curve, a pool or a refused token account inside the call fails the transaction. Rent the vault pays for an account
+/// pump opens at an appended address is counted as rent by the keeper rules and by fuel (appended_rent).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn check_appended(venue: u8, vault: &Pubkey, mint: &Pubkey, quote_mint: &Pubkey, user_base: &Pubkey, user_quote: &Pubkey, rest: &[AccountInfo]) -> ProgramResult {
+    let p = ids::venue_pos(venue);
+    let (market_acc, global, volume_acc) = (&rest[p.market as usize], &rest[p.global as usize], rest[p.volume_acc as usize].key);
+    let market = market_acc.key;
+    for x in rest[p.len as usize..].iter() {
+        require!(x.key != vault && x.key != user_base && x.key != user_quote, HbError::AccountIndexMismatch);
+        if *x.owner == PUMP || *x.owner == PUMP_AMM {
+            require!(x.key != market && x.key != global.key && x.key != volume_acc, HbError::ForeignMarketAccount);
+            let d = x.try_borrow_data()?;
+            let typed = d.len() >= 8 && d[..8] != [0u8; 8];
+            let is_market = typed && (d[..8] == DISC_BONDING_CURVE || d[..8] == DISC_POOL);
+            require!(!is_market && (typed || !x.is_writable), HbError::ForeignMarketAccount);
+        } else if (*x.owner == SPL_TOKEN || *x.owner == TOKEN_2022) && x.key != mint && x.key != quote_mint {
+            let d = x.try_borrow_data()?;
+            if is_token_account(x.owner, &d) {
+                let (m, o) = (key_at(&d, 0)?, key_at(&d, 32)?);
+                let ok = m == *quote_mint
+                    && o != *vault
+                    && o != *market
+                    && o != Pubkey::default()
+                    // the listed recipient first: the common case, and no address derivation for it
+                    && (key_listed(&global.try_borrow_data()?, &o) || creator_vault(venue, market_acc) == Some(o));
+                require!(ok, HbError::ForeignMarketAccount);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Which appended accounts (the ones after the venue's compiled positions) hold no lamports: bit i = the i-th of them.
+/// Taken before the pump call, for appended_rent after it. Accounts past the 64th are not marked.
+#[inline(never)]
+fn appended_empty(appended: &[AccountInfo]) -> u64 {
+    let mut m = 0u64;
+    for (i, x) in appended.iter().take(64).enumerate() {
+        if x.lamports() == 0 {
+            m |= 1 << i;
+        }
+    }
+    m
+}
+
+/// Rent of the accounts pump opened in the call at appended addresses. When pump appended user_volume_accumulator to
+/// its first `buy`, the account was opened inside the trade and its rent was paid by the user; if that repeats on an
+/// instruction the vault calls, that rent is rent, as the pinned volume accumulator's is, and not part of the trade's
+/// price. Counted: an appended address that held 0 lamports before the call (`empty`, from appended_empty) and is owned
+/// by pump, PumpSwap or pump-fees after it; only its rent-exempt minimum for its length (lamports beyond that are not
+/// rent); each address once, however many times it was passed. An address that stayed a System account, or became a
+/// token account, counts nothing. The callers cap the sum, together with the pinned accumulator's, at rent_allowance.
+/// Custody does not read this: what the vault may lose in lamports is bounded there, as before.
+#[inline(never)]
+fn appended_rent(appended: &[AccountInfo], empty: u64) -> Result<u64, ProgramError> {
+    if empty == 0 {
+        return Ok(0);
+    }
+    let rent = Rent::get()?;
+    let mut sum = 0u64;
+    for (i, x) in appended.iter().take(64).enumerate() {
+        if empty & (1 << i) == 0 || x.lamports() == 0 || !(*x.owner == PUMP || *x.owner == PUMP_AMM || *x.owner == PUMP_FEES) {
+            continue;
+        }
+        if appended[..i].iter().any(|y| y.key == x.key) {
+            continue;
+        }
+        sum = sum.saturating_add(x.lamports().min(rent.minimum_balance(x.data_len())));
+    }
+    Ok(sum)
 }
 
 // ---------------------------------------------------------------- 1 set_global (config_admin)
 
 /// Accounts: config_admin [s], global [w], program_data (needed by kind 0 only). Args: kind u8, payload.
-///   0 keeper(pubkey; default = no keeper; never config_admin / upgrade authority / burner / infra)
+///   0 keeper(pubkey; default = no keeper; never config_admin / upgrade authority / burner / infra). Also ends every
+///     coin's signer: Global.signer_epoch + 1 (saturating), so a signer a former keeper named stops at once
+///  14 (no payload) end every coin's signer, keeper unchanged: Global.signer_epoch + 1 (saturating)
 ///   3 fallback_after_slots(u64)   4 poke_min_slots(u64)   6 allow entry(index u8, AllowEntry)
 ///   7 pause_until_ts(u64, unix seconds): a new pause reaches at most 72 h (abs::MAX_PAUSE_SECS)
 ///     ahead and may start only once a cool-down as long as the last pause has passed since it ended; a running pause
@@ -617,10 +876,13 @@ fn check_pump_accounts(c: &Coin, vault: &Pubkey, rest: &[AccountInfo]) -> Progra
 ///     (ids::abs::fallback_min_trade) and must not be listed already
 ///  11 rent_allowance(u64, inside abs::MIN_RENT_ALLOWANCE..=MAX_RENT_ALLOWANCE)
 ///  12 fee_refund_lamports(u64, inside 0..=abs::MAX_FEE_REFUND_LAMPORTS; 0 switches the refund off)
+///  13 the keeper rules (rules::set): fill u16, slot_impact u16, free_dev u16, excess u16, ref_rate u16 (bps),
+///     slot_trades u8, minute_vol u32 (bps), each inside its compiled range (rules::hard, else 7107). A set tighter or
+///     equal in every field applies at once; a looser one applies 48 h later (Global keeps it pending until then)
 /// Kinds 1, 2, 5, 8 and 10 are unused and return InvalidInstruction.
 /// The config admin cannot change program ids, seeds, the burner, quote mints, a coin's pinned addresses, the
-/// compiled allowlist entries or the money checks, and every value it sets stays inside ids::abs. No delay is
-/// coded here.
+/// compiled allowlist entries or the money checks, and every value it sets stays inside ids::abs. Only a looser rule
+/// set (kind 13) waits; every other kind takes effect at once.
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
 fn set_global(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
     let a = accs(accounts, 2)?;
@@ -634,6 +896,13 @@ fn set_global(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> Pro
             g.keeper = r.key()?;
             let program_data = a.get(2).ok_or(HbError::NotEnoughAccounts)?;
             check_keeper_role(&g, upgrade_authority(program_id, program_data)?)?;
+            // a stolen keeper could have named signers of its own on every coin: rotating the keeper ends them all
+            g.signer_epoch = g.signer_epoch.saturating_add(1);
+            msg!("hb:signer_epoch {}", g.signer_epoch);
+        }
+        14 => {
+            g.signer_epoch = g.signer_epoch.saturating_add(1);
+            msg!("hb:signer_epoch {}", g.signer_epoch);
         }
         3 => g.fallback_after_slots = r.u64()?,
         4 => g.poke_min_slots = r.u64()?,
@@ -646,6 +915,13 @@ fn set_global(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> Pro
         }
         11 => g.rent_allowance = r.u64()?,
         12 => g.fee_refund_lamports = r.u64()?,
+        13 => {
+            let s = crate::rules::RuleSet {
+                fill: r.u16()?, slot_impact: r.u16()?, free_dev: r.u16()?, excess: r.u16()?, ref_rate: r.u16()?, slot_trades: r.u8()?,
+                minute_vol: r.u32()?,
+            };
+            crate::rules::set(&mut g.rules, &s, now_ts(&Clock::get()?))?;
+        }
         9 => {
             // fill an empty quote slot, once. The mint must be compiled (check_global_values:
             // QuoteBoundsNotCompiled) and must not be listed already; a filled slot's mint never changes.
@@ -731,7 +1007,8 @@ fn set_config_admin(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) 
 ///           14.. the account of every shareholder other than the vault and Global.burner, any order
 ///           (own launch: the creator; outside 95 %: the other holders of the 5 %; outside 100 %: none). Read-only.
 /// Such a shareholder must be payable by pump's distribution (check_payable), so a coin whose vault could not be
-/// paid is not registered.
+/// paid is not registered. The curve's spot is recorded as the coin's first observation for the keeper rules
+/// (rules::seed: R3's reference from the next slot on).
 #[inline(never)] // each handler keeps its own stack frame (SBF frames are 4 KiB)
 fn register_coin(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     register_inner(program_id, accounts, None)
@@ -752,6 +1029,134 @@ fn check_payable(extra: &[AccountInfo], k: &Pubkey) -> ProgramResult {
         HbError::ShareholderUnpayable
     );
     Ok(())
+}
+
+/// What the pair rule (check_pair) stores in Coin: quote_kind 1, the curve's depth and initial virtual quote reserves
+/// (quote_scale), and the first fuel reference: max(the pair pool's spot, 30 SOL / quote_scale). All zero for SOL and
+/// Global-slot coins.
+#[derive(Clone, Copy, Default)]
+struct PairTerms {
+    kind: u8,
+    depth: u8,
+    scale: u64,
+    fuel_ref: u128,
+}
+
+/// A pair's mint (the curve's quote, on no Global slot): SPL Token or Token-2022 (the given program, already equal to
+/// the mint's owner), initialized, no mint authority, no freeze authority, not Token-2022's native mint; an SPL mint is
+/// exactly 82 bytes; a Token-2022 mint is 82 bytes, or has account type 1 (Mint) at byte 165 and only extensions 18
+/// MetadataPointer / 19 TokenMetadata in its TLV list from byte 166 (the walk ends at a type-0 entry or the data's end).
+/// A freeze authority could freeze the vault's account; a permanent delegate (12) could move its tokens; a transfer fee
+/// (1), a transfer hook (14), a pausable (26) or default-frozen (6) mint, a close authority (3), confidential (4, 16),
+/// non-transferable (9), interest-bearing (10) or scaled-UI (25) extensions change what the vault holds or can move.
+/// Extensions cannot be added after a mint is initialized, so this holds for the coin's life. Refused: 7114.
+#[inline(never)]
+pub fn check_pair_mint(m: &AccountInfo, prog: &Pubkey) -> ProgramResult {
+    require!(*m.key != TOKEN_2022_NATIVE_MINT && *m.key != WSOL, HbError::QuoteMintNotAccepted);
+    let d = m.try_borrow_data()?;
+    require!(d.len() >= 82 && d[45] == 1, HbError::QuoteMintNotAccepted);
+    // COption tags: mint authority (0..4) and freeze authority (46..50) both None
+    require!(d[0..4] == [0u8; 4] && d[46..50] == [0u8; 4], HbError::QuoteMintNotAccepted);
+    if *prog == SPL_TOKEN || d.len() == 82 {
+        require!(d.len() == 82, HbError::QuoteMintNotAccepted);
+        return Ok(());
+    }
+    require!(d.len() > 166 && d[165] == 1, HbError::QuoteMintNotAccepted);
+    let mut o = 166usize;
+    while o + 4 <= d.len() {
+        let t = u16::from_le_bytes([d[o], d[o + 1]]);
+        if t == 0 {
+            break;
+        }
+        require!(t == 18 || t == 19, HbError::QuoteMintNotAccepted);
+        o += 4 + u16::from_le_bytes([d[o + 2], d[o + 3]]) as usize;
+    }
+    Ok(())
+}
+
+/// The pair's canonical PumpSwap pool against WSOL: PDA ["pool", [0, 0], pump's PDA ["pool-authority", pair], pair, WSOL]
+/// under PumpSwap. Only pump's migration of a SOL-quoted curve creates it, so it proves "a pump coin that graduated from a
+/// SOL curve" and is fuel's only market.
+pub fn pair_pool_address(pair: &Pubkey) -> Pubkey {
+    let (auth, _) = Pubkey::find_program_address(&[b"pool-authority", pair.as_ref()], &PUMP);
+    Pubkey::find_program_address(&[b"pool", &[0, 0], auth.as_ref(), pair.as_ref(), WSOL.as_ref()], &PUMP_AMM).0
+}
+
+/// The pair pool's state as fuel and registration read it: its two token accounts (the keys the pool stores) and its
+/// spot, lamports per pair unit (Q64) = (WSOL balance + virtual quote) / pair balance. The pool must be the pair's
+/// canonical pool (key, owner, discriminator), base mint = the pair, quote mint = WSOL, not mayhem / cashback, its
+/// virtual quote within hard::NO_PIN_MAX_VIRTUAL (1 000 SOL), and its price positive; the token accounts must be the
+/// ones it names, owned by a token program, of the right mints, owned by the pool. `err` is raised otherwise.
+struct PairPool {
+    base: Pubkey,
+    quote: Pubkey,
+    rq: u64,
+    rb: u64,
+}
+#[inline(never)]
+fn read_pair_pool<'a>(pair: &Pubkey, pool: &AccountInfo, base: &AccountInfo<'a>, quote: &AccountInfo<'a>, err: HbError) -> Result<PairPool, ProgramError> {
+    require!(*pool.key == pair_pool_address(pair) && *pool.owner == PUMP_AMM, err);
+    let (pb, pq, v) = {
+        let d = pool.try_borrow_data()?;
+        require!(d.len() >= pool_layout::MIN_LEN_FOR_PRICE && d[0..8] == DISC_POOL, err);
+        require!(key_at(&d, pool_layout::BASE_MINT)? == *pair && key_at(&d, pool_layout::QUOTE_MINT)? == WSOL, err);
+        require!(d[pool_layout::IS_MAYHEM] == 0 && d[pool_layout::IS_CASHBACK] == 0, err);
+        let o = pool_layout::VIRTUAL_QUOTE_RESERVES;
+        let v = i128::from_le_bytes(d[o..o + 16].try_into().unwrap());
+        require!(v.unsigned_abs() <= crate::rules::hard::NO_PIN_MAX_VIRTUAL, err);
+        (key_at(&d, pool_layout::POOL_BASE_TOKEN_ACCOUNT)?, key_at(&d, pool_layout::POOL_QUOTE_TOKEN_ACCOUNT)?, v)
+    };
+    require!(*base.key == pb && *quote.key == pq, err);
+    for (acc, m) in [(base, pair), (quote, &WSOL)] {
+        require!(*acc.owner == SPL_TOKEN || *acc.owner == TOKEN_2022, err);
+        let d = acc.try_borrow_data()?;
+        require!(d.len() >= 165 && key_at(&d, 0)? == *m && key_at(&d, 32)? == *pool.key, err);
+    }
+    let (q, b) = (token_amount_or_zero(quote)?, token_amount_or_zero(base)?);
+    let rq = (q as i128).checked_add(v).ok_or(err)?;
+    require!(rq > 0 && rq <= u64::MAX as i128 && b > 0, err);
+    Ok(PairPool { base: pb, quote: pq, rq: rq as u64, rb: b })
+}
+
+/// The pair rule of register_inner (a curve quoted in a token on no Global slot): the pair's mint (check_pair_mint,
+/// 7114); its canonical pool against WSOL and the pool's two token accounts among `extra` (the accounts from 14 on,
+/// found by key; 7115); the coin's curve: at least PAIR_MIN_LEN bytes, depth 1, initial virtual quote reserves > 0
+/// and, on a curve that is not complete, virtual quote == initial + real quote exactly (7116); the initial reserves
+/// within QUOTE_SCALE_BAND of 30 SOL at the pool's spot (7123). Returns quote_kind 1, the depth, quote_scale and the
+/// first fuel reference, max(the pool's spot, the create price 30 SOL / quote_scale).
+fn check_pair(quote_mint: &AccountInfo, quote_prog: &Pubkey, curve: &AccountInfo, extra: &[AccountInfo]) -> Result<PairTerms, ProgramError> {
+    check_pair_mint(quote_mint, quote_prog)?;
+    let (depth, scale) = {
+        let cd = curve.try_borrow_data()?;
+        use crate::ids::curve_layout as C;
+        require!(cd.len() >= C::PAIR_MIN_LEN, HbError::QuoteScaleUnreadable);
+        let (depth, init) = (cd[C::DEPTH], u64_at(&cd, C::INITIAL_VIRTUAL_QUOTE_RESERVES)?);
+        require!(depth == 1 && init > 0, HbError::QuoteScaleUnreadable);
+        if cd[C::COMPLETE] == 0 {
+            let (vq, rq) = (u64_at(&cd, C::VIRTUAL_QUOTE_RESERVES)?, u64_at(&cd, C::REAL_QUOTE_RESERVES)?);
+            require!(init.checked_add(rq) == Some(vq), HbError::QuoteScaleUnreadable);
+        }
+        (depth, init)
+    };
+    let pool_key = pair_pool_address(quote_mint.key);
+    let find = |k: &Pubkey| extra.iter().find(|x| x.key == k);
+    let pool = find(&pool_key).ok_or(HbError::QuoteMarketMissing)?;
+    let (pb, pq) = {
+        let d = pool.try_borrow_data()?;
+        require!(d.len() >= pool_layout::MIN_LEN, HbError::QuoteMarketMissing);
+        (key_at(&d, pool_layout::POOL_BASE_TOKEN_ACCOUNT)?, key_at(&d, pool_layout::POOL_QUOTE_TOKEN_ACCOUNT)?)
+    };
+    let (base, quote) = (find(&pb).ok_or(HbError::QuoteMarketMissing)?, find(&pq).ok_or(HbError::QuoteMarketMissing)?);
+    let pp = read_pair_pool(quote_mint.key, pool, base, quote, HbError::QuoteMarketMissing)?;
+    // 30 SOL at the pool's spot, in pair units: 30e9 x rb / rq. quote_scale within QUOTE_SCALE_BAND of it, either way
+    let at_spot = abs::QUOTE_SCALE_SOL as u128 * pp.rb as u128 / pp.rq as u128;
+    let band = abs::QUOTE_SCALE_BAND as u128;
+    require!(scale as u128 * band >= at_spot && scale as u128 <= at_spot.saturating_mul(band), HbError::QuoteScaleOutOfBand);
+    // the first fuel reference: max(the pool's spot, the pair's price at the coin's create = 30 SOL / quote_scale).
+    // register_coin is permissionless, so the pool's spot may have been pushed down inside the registration bundle;
+    // the floor keeps such a push from seeding the reference under the create price (review 16.12). scale > 0 here.
+    let create_price = ((abs::QUOTE_SCALE_SOL as u128) << 64) / scale as u128;
+    Ok(PairTerms { kind: 1, depth, scale, fuel_ref: price_q64(pp.rq, pp.rb)?.max(create_price) })
 }
 
 /// A legacy registration's terms: the split stored in Coin and the old keyed wallet the mint's fee share pays.
@@ -794,13 +1199,18 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
         (key_at(&cd, curve_layout::QUOTE_MINT)?, if vq > 0 && vt > 0 { price_q64(vq, vt)? } else { 0 })
     };
 
-    // the quote: SOL, or a token on Global's list
+    // the quote, three ways in: SOL; a token on one of Global's slots (USDC / WBTC, compiled bounds, quote_kind 0); or
+    // a graduated pump coin quoted in SOL (the pair rule, check_pair: quote_kind 1, its quote_scale and fuel reference)
     let quote_is_sol = curve_quote == Pubkey::default() || curve_quote == WSOL;
+    let mut pair = PairTerms::default();
     if quote_is_sol {
         require!(*quote_mint.key == WSOL && *quote_prog.key == SPL_TOKEN, HbError::QuoteNotAllowed);
     } else {
-        require!(*quote_mint.key == curve_quote && g.quote(&curve_quote).is_some(), HbError::QuoteNotAllowed);
+        require!(*quote_mint.key == curve_quote, HbError::QuoteNotAllowed);
         require!((*quote_prog.key == SPL_TOKEN || *quote_prog.key == TOKEN_2022) && quote_mint.owner == quote_prog.key, HbError::QuoteNotAllowed);
+        if g.quote(&curve_quote).is_none() {
+            pair = check_pair(quote_mint, quote_prog.key, curve, accounts.get(14..).unwrap_or(&[]))?;
+        }
     }
 
     // the vault and the coin state
@@ -921,7 +1331,7 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
         system_transfer(payer, vault, need - vault.lamports(), &[])?;
     }
 
-    let c = Coin {
+    let mut c = Coin {
         version: VERSION, bump: coin_bump, vault_bump, venue: 0, quote_is_sol: quote_is_sol as u8,
         mint: *mint.key, quote_mint: *quote_mint.key, quote_program: *quote_prog.key, curve: *curve.key,
         pool: Pubkey::default(), pool_base: Pubkey::default(), pool_quote: Pubkey::default(), vault_base: vb, vault_quote: vq, pool_sigma: 0, pool_lp_supply: 0,
@@ -937,9 +1347,17 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
         legacy_wallet: legacy.map(|l| l.wallet).unwrap_or_default(),
         win_index: 0, win_fb: [0; WINDOW_N], vault_share_bps,
         last_refund_slot: 0, total_fee_refunded: 0, fee_refunds: 0,
+        quote_scale: pair.scale, quote_kind: pair.kind, quote_depth: pair.depth,
+        fuels: 0, total_fuel_quote: 0, total_fuel_lamports: 0, last_fuel_slot: 0, fuel_ref_q64: pair.fuel_ref,
     };
+    // no signer at registration (the record at 920..1008 of the new account is zero): set_coin_signer names one
+    // the keeper rules: the curve's spot is the coin's first observation, in the registration slot, so it is R3's
+    // reference from the next slot on (re-check 16.12: before, a coin's first keeper trade had no reference). As with
+    // migrate_venue, only CUR is written: a push before the registration in its own slot is not a reference there.
+    let ref_rate = crate::rules::effective(&g.rules, now_ts(&clock)).ref_rate;
+    crate::rules::seed(&mut c, ref_rate, curve_spot, clock.slot);
     c.store(&mut coin.try_borrow_mut_data()?);
-    msg!("hb:register_coin {} sol={} legacy={} creator={} vault_bps={}", mint.key, quote_is_sol, legacy.is_some(), creator, vault_share_bps);
+    msg!("hb:register_coin {} sol={} legacy={} creator={} vault_bps={} pair={} scale={}", mint.key, quote_is_sol, legacy.is_some(), creator, vault_share_bps, pair.kind, pair.scale);
     Ok(())
 }
 
@@ -947,7 +1365,9 @@ fn register_inner(program_id: &Pubkey, accounts: &[AccountInfo], legacy: Option<
 
 /// Accounts: config_admin [s], then the 14 accounts of register_coin (slot 6 = the mint's sharing config, as there),
 /// then 15 the legacy wallet [s] (the old keyed wallet the mint's fee share pays), 16 its marker [w]
-/// (PDA ["legacy", wallet]). Args: platform_bps u16, infra_bps u16 (each under its compiled-in maximum).
+/// (PDA ["legacy", wallet]), then 17.. (optional) what register_coin takes from 14 on: for a coin quoted in a pump coin,
+/// the pair's canonical pool against WSOL and its two token accounts (the pair rule). Args: platform_bps u16, infra_bps
+/// u16 (each under its compiled-in maximum).
 /// The wallet signs (its owner binds it to this coin), is a System account and a shareholder
 /// of this mint's sharing config, and gets one marker, so it belongs to exactly one coin; a second registration of
 /// the same wallet fails with AlreadyInitialized. Register and assign the wallet in one transaction: once assigned to
@@ -971,7 +1391,15 @@ fn register_legacy(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -
         HbError::WrongLegacyWallet
     );
     let mint = *a[5].key;
-    register_inner(program_id, &a[1..15], Some(LegacyTerms { platform_bps: p, infra_bps: i, wallet: *wallet.key }))?;
+    let terms = Some(LegacyTerms { platform_bps: p, infra_bps: i, wallet: *wallet.key });
+    if a.len() > 17 {
+        // the register_coin list: its 14 fixed accounts, then the accounts after the marker as its accounts 14..
+        let mut v: Vec<AccountInfo> = a[1..15].to_vec();
+        v.extend_from_slice(&a[17..]);
+        register_inner(program_id, &v, terms)?;
+    } else {
+        register_inner(program_id, &a[1..15], terms)?;
+    }
     // the marker: one wallet, one coin
     let (mpda, mbump) = Pubkey::find_program_address(&[SEED_LEGACY, wallet.key.as_ref()], program_id);
     require!(mpda == *marker.key, HbError::LegacyMarkerMismatch);
@@ -1033,7 +1461,9 @@ fn check_legacy_marker(program_id: &Pubkey, marker: &AccountInfo, wallet: &Pubke
 // ---------------------------------------------------------------- 12 sweep_legacy (anyone)
 
 /// Accounts: caller [s], global, coin, legacy_wallet [w], vault [w], platform [w], infra [w], marker (PDA
-/// ["legacy", wallet], written by register_legacy).
+/// ["legacy", wallet], written by register_legacy); optional: 8 system, 9 the instructions sysvar (LAST): with them, the
+/// caller [w] and Coin [w], a sweep by an actor of the coin carries the fee refund (tag 12 in REFUND_TAGS; anyone else:
+/// no refund, the sweep runs the same).
 /// The old keyed wallet, once its owner signed System `assign` to hb_vault, is a program-owned account with no data:
 /// its lamports above the rent minimum go out in the stored split. No destination is taken from the caller: the
 /// marker names the one mint whose vault the wallet pays.
@@ -1043,7 +1473,7 @@ fn sweep_legacy(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     let (caller, global, coin, wallet, vault, platform, infra, marker) = (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]);
     require!(caller.is_signer, HbError::MissingSignature);
     let g = load_global(program_id, global)?;
-    let c = load_coin(program_id, coin)?;
+    let mut c = load_coin(program_id, coin)?;
     require!(c.legacy == 1, HbError::NotLegacy);
     require!(*wallet.key == c.legacy_wallet && wallet.owner == program_id && wallet.data_is_empty(), HbError::WrongLegacyWallet);
     check_legacy_marker(program_id, marker, wallet.key, &c.mint)?;
@@ -1053,6 +1483,18 @@ fn sweep_legacy(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     let amount = wallet.lamports().saturating_sub(floor);
     require!(amount > 0, HbError::ZeroAmount);
     let (p, i, v) = legacy_split(&c, amount);
+    // the fee refund of an actor's sweep (a moved coin's standalone sweep is then paid back like its trades). Only in
+    // the refund form (System as account 8, the instructions sysvar last, Coin writable); the old 8-account form and
+    // every other caller run exactly as before and store nothing. Every check of the sweep is done by now and the
+    // moves below cannot fail. The refund is a CPI and comes BEFORE them: the runtime refuses a CPI while lamports
+    // moved by hand are still unbalanced among the accounts it has seen. So it is paid from what the vault held before
+    // this sweep's share arrives (a vault at its floor skips it: "floor").
+    if a.len() > 9 && coin.is_writable {
+        let clock = Clock::get()?;
+        if fee_refund(program_id, &g, &mut c, coin, caller, vault, a.get(8), trailing_ixs_sysvar(a), clock.slot, now_ts(&clock))? > 0 {
+            c.store(&mut coin.try_borrow_mut_data()?);
+        }
+    }
     **wallet.try_borrow_mut_lamports()? -= amount;
     **platform.try_borrow_mut_lamports()? += p;
     **infra.try_borrow_mut_lamports()? += i;
@@ -1064,8 +1506,12 @@ fn sweep_legacy(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
 // ---------------------------------------------------------------- 6 migrate_venue (anyone)
 
 /// Accounts: payer [s,w], global, coin [w], vault, curve, pool, pool_base, pool_quote, quote_mint, vault_quote [w],
-///           system, quote_token_program, ata_program. When the payer is the keeper and the vault is passed [w],
-///           the switch carries the fee refund (with the instructions sysvar as a 14th, last account).
+///           system, quote_token_program, ata_program. When the payer is an actor of the coin and the vault is passed
+///           [w], the switch carries the fee refund (with the instructions sysvar as a 14th, last account).
+/// The vault's quote account (a SOL coin's wSOL account; a paired coin's was opened at registration): when the vault
+/// is passed [w] and holds at least its floor (rent-exempt(0) + RESERVE_LAMPORTS) + what the account still needs
+/// + one fee refund, the VAULT pays that rent itself (the lamports stay in the vault's own token account); otherwise
+/// the payer does, as before. Whoever calls, this happens once per coin (venue 0 -> 1).
 /// Pins the canonical pool and its two token accounts in Coin; nothing changes them later. Also pins the pool's sigma
 /// (virtual quote + protocol fees + creator fees) with its LP supply, best effort: an
 /// unparseable value leaves the pin empty and never refuses the switch.
@@ -1095,11 +1541,11 @@ fn migrate_venue(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
         require!(key_at(&pd, pool_layout::BASE_MINT)? == c.mint && key_at(&pd, pool_layout::QUOTE_MINT)? == c.quote_mint, HbError::WrongMarketAccount);
         // pin sigma = v + protocol fees + creator fees, which a fee sweep does not change; sigma is >= 0 on every pump
         // pool. Sigma is pinned per LP unit (LP deposits and withdrawals scale it), so the supply is pinned too.
-        // Best effort: only poke and the fallback read the pin; the keeper's pool trades read no pool state. When sigma
+        // Best effort: poke and the fallback read the pin strictly, the keeper rules loosely (rules::market). When sigma
         // or the LP supply does not parse (pool shorter than 287 bytes, sigma < 0 or > u64, LP supply 0: a pump admin
         // change or a layout move), the venue still switches and the pin is left empty (pool_lp_supply 0): poke and the
         // fallback refuse 7087 until recentre_pool (anyone, the value read from the pool) or repin_pool sets it, while
-        // the keeper can trade the graduated coin.
+        // the keeper can trade the graduated coin (its rules then use the no-pin bound of rules::market).
         let pin = match pool_virtual_and_sigma(&pd) {
             Ok((_, sigma, lp)) if sigma >= 0 && sigma <= u64::MAX as i128 && lp > 0 => (sigma as u64, lp),
             _ => (0, 0),
@@ -1115,7 +1561,19 @@ fn migrate_venue(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     }
     require!(*quote_mint.key == c.quote_mint && *quote_prog.key == c.quote_program, HbError::QuoteNotAllowed);
     require!(*vault_quote.key == c.vault_quote, HbError::WrongVaultQuoteAccount);
-    create_ata_idempotent(payer, vault_quote, vault, quote_mint, system, quote_prog, ata_prog)?;
+    // the vault pays its own quote account when it can: not created yet, the vault writable, and after it the vault
+    // still holds its floor and one refund. (A coin quoted in a token had it opened at registration: nothing to pay.)
+    let need = if is_uncreated(vault_quote) { rent_exempt(token_layout::BASE_LEN)?.saturating_sub(vault_quote.lamports()) } else { 0 };
+    let keep = rent_exempt(0)?.saturating_add(abs::RESERVE_LAMPORTS).saturating_add(g.fee_refund_lamports.min(abs::MAX_FEE_REFUND_LAMPORTS));
+    if need > 0 && c.quote_is_sol == 1 && vault.is_writable && vault.lamports() >= keep.saturating_add(need) {
+        let bump = [c.vault_bump];
+        let mint_key = c.mint;
+        create_ata_idempotent_signed(vault, vault_quote, quote_mint, system, quote_prog, ata_prog, &vault_seeds(&mint_key, &bump))?;
+        require!(*vault.owner == SYSTEM && vault.data_is_empty(), HbError::VaultChangedByCpi);
+        msg!("hb:migrate_venue vault paid {}", need);
+    } else {
+        create_ata_idempotent(payer, vault_quote, vault, quote_mint, system, quote_prog, ata_prog)?;
+    }
     c.venue = 1;
     c.pool = *pool.key;
     c.pool_base = pb;
@@ -1131,6 +1589,10 @@ fn migrate_venue(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult
     let clock = Clock::get()?;
     let slot = clock.slot;
     seed_reference(&mut c, spot, slot);
+    // the keeper rules: the pool spot is the coin's latest observation in this slot and R3's reference from the next
+    // slot on; a keeper trade in this slot is measured against the curve's latest keeper spot (rules::seed)
+    let ref_rate = crate::rules::effective(&g.rules, now_ts(&clock)).ref_rate;
+    crate::rules::seed(&mut c, ref_rate, spot, slot);
     msg!("hb:migrate_venue pool={}", pool.key);
     // the keeper's fee refund when the keeper pays for the switch (vault passed [w]); anyone else: no refund
     fee_refund(program_id, &g, &mut c, coin, payer, vault, Some(system), trailing_ixs_sysvar(a), slot, now_ts(&clock))?;
@@ -1189,7 +1651,7 @@ fn repin_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
 ///   stopped. Any parseable sigma >= 0 with LP supply > 0 is pinned then. The pool's key, owner, discriminator, mints
 ///   and token-account keys must still match Coin (a moved layout fails there), and the fallback keeps its own
 ///   compiled band, slip, impact, 1 % per buy and 5 % a day.
-/// The value is read, never supplied; the keeper's trades do not read the pin.
+/// The value is read, never supplied. The keeper rules read the pin only loosely (rules::market: within half of it).
 #[inline(never)]
 fn recentre_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let a = accs(accounts, 3)?;
@@ -1301,7 +1763,7 @@ fn wrap(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     // while the refund is on, anyone but the keeper leaves abs::REFUND_BUFFER_LAMPORTS unwrapped above the floor: the
     // refund pays from lamports only, so wrapping every lamport above the floor would leave later keeper transactions
     // of a pool coin unrefunded. The keeper's own wrap may go down to the floor.
-    if g.fee_refund_lamports > 0 && !is_keeper(&g, caller) {
+    if g.fee_refund_lamports > 0 && !is_actor(&g, coin, caller) {
         require!(vault.lamports() - amount >= floor.saturating_add(abs::REFUND_BUFFER_LAMPORTS), HbError::WrapIntoRefundBuffer);
     }
     // wrapping down to the floor still leaves a fresh pool coin able to pay PumpSwap's accumulator rent on its first
@@ -1344,7 +1806,7 @@ fn burn(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
     // a standalone burn is the keeper's only. The fallback's burn is the one inside its own buy (trade),
     // of exactly what that buy got, so a keyless caller can never burn the vault's standing stock.
     require!(caller.is_signer, HbError::MissingSignature);
-    require!(is_keeper(&g, caller), HbError::BurnKeeperOnly);
+    require!(is_actor(&g, coin, caller), HbError::BurnKeeperOnly);
     check_vault(program_id, &c, vault)?;
     require!(*vault_base.key == c.vault_base, HbError::WrongVaultBaseAccount);
     require!(*mint.key == c.mint, HbError::WrongMint);
@@ -1379,11 +1841,12 @@ fn burn(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramRe
 ///   6 market [w] (curve or pool)  7 market_base  8 market_quote (the pool's token accounts; on the curve any account)
 ///   9 token_2022  10 mint [w]  11 target program (pump or PumpSwap)  12.. the pump instruction's own accounts
 /// Args: side u8 (0 buy, 1 sell), allow index u8, amount u64 (quote in for a buy, base in for a sell),
-///       limit u64 (min base out / min quote out), reason u8 (a label for the log; layer 2 may read it).
-/// A keeper trade has no size, share, impact, slip, interval, same-slot, daily or price-band
-/// limit and may complete the curve. Its bounds are custody only: the vault and its token accounts
-/// unchanged by the call, base and quote moving the trade's way, at most amount (+ rent_allowance of rent), min-out,
-/// and the compiled lamport floor. A fallback buy keeps its own compiled bounds (abs::FALLBACK_*).
+///       limit u64 (min base out / min quote out), reason u8 (a label for the log; no check reads it).
+/// A keeper trade may complete the curve. Its bounds are custody (the vault and its token accounts unchanged by the
+/// call, base and quote moving the trade's way, at most amount (+ rent_allowance of rent), min-out, the compiled
+/// lamport floor) and the keeper rules R1-R5 (rules.rs), which read the market from the pump list's pinned accounts
+/// just before and just after the call and the vault's own balance changes, never `amount`, `limit` or `reason`.
+/// A fallback buy keeps its own compiled bounds (abs::FALLBACK_*) and is not subject to R1-R5.
 /// The instructions sysvar may follow the pump list as the LAST account; it is then taken
 /// off the list (pump never sees it) and lets the keeper's trade carry the fee refund (fee_refund). Without it the trade runs
 /// the same and pays no refund.
@@ -1407,7 +1870,7 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     let slot = clock.slot;
     let ts = now_ts(&clock);
     check_not_paused(&g, ts)?;
-    let fallback = matches!(role(&g, &c, caller, slot, ts)?, Role::Fallback);
+    let fallback = matches!(role(&g, &c, coin, caller, slot, ts)?, Role::Fallback);
     require!(!(fallback && !buy), HbError::FallbackSellNotAllowed);
 
     // pinned addresses
@@ -1446,12 +1909,18 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     let sol = c.quote_is_sol == 1;
     let rent_allowance = g.rent_allowance.clamp(abs::MIN_RENT_ALLOWANCE, abs::MAX_RENT_ALLOWANCE) as u128;
 
-    // ---- before: the vault's own balances (custody). A keeper trade reads no market state: no
-    // reserves, no pool pin, no reference. Pump itself refuses an empty or broken market inside the call.
+    // ---- before: the vault's own balances (custody), and the lamports of the vault's volume accumulator at its
+    // compiled position (the keeper rules count rent pump takes for it as rent, not as price)
     let lam0 = vault.lamports();
     let b0 = token_amount_or_zero(vault_base)?;
     let q0 = token_amount_or_zero(vault_quote)?;
     let quote0: u128 = if sol { lam0 as u128 + q0 as u128 } else { q0 as u128 };
+    let vpos = ids::venue_pos(c.venue);
+    let acc = &rest[vpos.volume_acc as usize];
+    let acc0 = acc.lamports();
+    // appended addresses with nothing at them yet, for appended_rent after the call (read there by a keeper trade on a
+    // SOL curve: the one case where rent and price are both lamports of the vault)
+    let app_empty = if rest.len() > vpos.len as usize { appended_empty(&rest[vpos.len as usize..]) } else { 0 };
     // the fallback's pre-trade bounds (compiled): 3 samples, the band against min(EMA, median of three),
     // the interval. Read only when the caller is not the keeper.
     let (mut rq0, mut rb0) = (0u64, 0u64);
@@ -1467,6 +1936,11 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
         require!(p0 <= cap, HbError::PriceAwayFromReference);
         require!(c.last_trade_slot == 0 || slot >= c.last_trade_slot.saturating_add(abs::FALLBACK_MIN_INTERVAL_SLOTS), HbError::TooSoon);
     }
+    // the keeper rules before the call (rules::pre): the coin's per-slot state, R4, the market and the trade's deviation
+    // from the reference. The market is read from the pump list's pinned accounts (check_pump_accounts), not from 6-8.
+    let rules = crate::rules::effective(&g.rules, ts);
+    let (km, kmb, kmq) = (&rest[vpos.market as usize], &rest[vpos.market_base as usize], &rest[vpos.market_quote as usize]);
+    let kpre = if fallback { crate::rules::Pre::default() } else { crate::rules::pre(&mut c, &rules, buy, slot, km, kmb, kmq)? };
 
     // ---- the CPI: program id fixed by venue, discriminator from the allowlist, accounts passed through
     let mut data = Vec::with_capacity(8 + 16 + 4);
@@ -1491,6 +1965,12 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
     require!(*vault.owner == SYSTEM && vault.data_is_empty(), HbError::VaultChangedByCpi);
     check_vault_token_after(vault_base, &snap_b, &c.mint, vault.key, &TOKEN_2022)?;
     check_vault_token_after(vault_quote, &snap_q, &c.quote_mint, vault.key, &c.quote_program)?;
+    // appended accounts, as pump left them (an address that was empty before the call included). This second look is
+    // part of the rule, not a repeat: an empty address and a zeroed account of token-account length pass the look
+    // before the call, and only this one refuses what pump made of them.
+    if rest.len() > vpos.len as usize {
+        check_appended(c.venue, vault.key, &c.mint, &c.quote_mint, &c.vault_base, &c.vault_quote, rest)?;
+    }
     let lam1 = vault.lamports();
     let b1 = token_amount_or_zero(vault_base)?;
     let q1 = token_amount_or_zero(vault_quote)?;
@@ -1554,6 +2034,28 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
         require!(lam_quote == 0 || (lam0 as u128).saturating_sub(lam_quote) >= floor as u128, HbError::ReserveBreached);
     }
 
+    // ---- the keeper rules after the call (rules::post): R1, R2, R3, R5, on the quote the trade moved, rent apart. In a
+    // SOL pool the quote is wSOL and every lamport the vault lost is rent (as custody counts it). On a SOL curve the quote
+    // is lamports, and the rent is the vault's volume accumulator's lamport gain in this call plus the rent of the
+    // accounts pump opened in it at appended addresses (appended_rent), together at most rent_allowance: a
+    // coin moved into its vault with tokens but no accumulator pays that rent out of its first curve sale's proceeds,
+    // and the sale's price is what pump paid for the tokens, before that rent. A token quote moves only the token.
+    if !fallback {
+        let pool_sol = sol && c.venue == 1;
+        let (x0, x1) = if pool_sol { (q0 as u128, q1 as u128) } else { (quote0, quote1) };
+        let rent = if sol && !pool_sol {
+            let mut gain = acc.lamports().saturating_sub(acc0);
+            if app_empty != 0 {
+                gain = gain.saturating_add(appended_rent(&rest[vpos.len as usize..], app_empty)?);
+            }
+            (gain as u128).min(rent_allowance)
+        } else {
+            0
+        };
+        let (notional, tokens) = if buy { (x0.saturating_sub(x1).saturating_sub(rent), got_b) } else { ((x1 + rent).saturating_sub(x0), sold_b) };
+        crate::rules::post(&mut c, &rules, &kpre, buy, notional, tokens, ts, km, kmb, kmq)?;
+    }
+
     // ---- the fallback's own bounds after the call (compiled): no curve completion, per-buy share of the
     // vault and the market (never under the compiled floor), slip, impact, and the rolling day's share of the vault
     let (mut rq1, mut rb1) = (0u64, 0u64);
@@ -1566,7 +2068,13 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramR
         require!(b > 0, HbError::EmptyMarket);
         (rq1, rb1) = (q, b);
         let (rq0w, rb0w) = (rq0 as u128, rb0 as u128);
-        let floor = abs::fallback_min_trade(if sol { None } else { Some(&c.quote_mint) }).ok_or(HbError::QuoteBoundsNotCompiled)? as u128;
+        // the per-buy floor: a paired coin's from its quote_scale (the value of 0.0001 SOL in its pair at create); SOL and
+        // Global-slot coins keep the compiled ones
+        let floor = if c.quote_kind == 1 {
+            (c.quote_scale / abs::PAIR_FALLBACK_FLOOR_DIVISOR).max(1)
+        } else {
+            abs::fallback_min_trade(if sol { None } else { Some(&c.quote_mint) }).ok_or(HbError::QuoteBoundsNotCompiled)?
+        } as u128;
         let cap_vault = (quote0 * abs::FALLBACK_MAX_TRADE_BPS_OF_VAULT as u128 / BPS).max(floor);
         let cap_pool = (rq0w * abs::FALLBACK_MAX_TRADE_BPS_OF_POOL as u128 / BPS).max(floor);
         require!(spent_q <= cap_vault, HbError::TradeTooLargeForVault);
@@ -1633,25 +2141,28 @@ fn keeper_alive(g: &Global, c: &mut Coin, slot: u64, ts: u64) {
 
 // ---------------------------------------------------------------- the fee refund
 
-/// Fee refund: each coin's vault pays its keeper's network fees for that coin. At the end of a keeper instruction
-/// that did real work for this coin (trade, burn, wrap, migrate_venue, and a keeper_touch that was due), the vault
-/// pays the keeper that signed it Global.fee_refund_lamports (at most abs::MAX_FEE_REFUND_LAMPORTS) by a System
-/// transfer the vault signs. It moves lamports only from this coin's vault to that keeper; no instruction does it on
+/// Fee refund: each coin's vault pays the network fees of its actors' transactions for that coin. At the end of an
+/// instruction of an actor (is_actor: Global.keeper, or this coin's live signer) that did real work for this coin (trade,
+/// burn, wrap, migrate_venue, sweep_legacy, fuel, fund_signer, and a keeper_touch that was due), the vault pays the actor
+/// that signed it Global.fee_refund_lamports (at most abs::MAX_FEE_REFUND_LAMPORTS) by a System transfer the vault
+/// signs. It moves lamports only from this coin's vault to that actor ("keeper" below); no instruction does it on
 /// its own. Every condition is checked first and a miss SKIPS the refund (logged "hb:fee_refund skip ..."): it
 /// does not refuse, delay or shrink the instruction it rides on.
-/// - `keeper` signed and is Global.keeper (anyone else, a fallback caller, a former keeper after a rotation: no refund);
+/// - `keeper` signed and is an actor of this coin (anyone else, a fallback caller, a former keeper after a rotation, a
+///   signer of another coin, a signer named before the last epoch bump: no refund);
 /// - no pause runs (trade, burn and keeper_touch are refused anyway; wrap and migrate_venue run but pay nothing);
 /// - no refund was paid for this coin in this slot: a keeper key takes at most one refund per coin per slot, and a
 ///   transaction holding several of the coin's instructions (wrap + trade + burn) is refunded once, as it pays one fee;
 /// - the System program is passed (`system`), and the keeper, the vault and Coin are writable;
 /// - one refund per TRANSACTION: the instruction is top level (a program calling hb_vault gets no refund), the
 ///   instructions sysvar is passed as its last account (`ixs`), and every top-level hb_vault instruction of the
-///   transaction that may pay a refund (tags 3, 4, 5, 6, 15) names this same Coin as account 2. A transaction naming
+///   transaction that may pay a refund (REFUND_TAGS: 3, 4, 5, 6, 12, 15, 16, 18) names this same Coin as account 2. A transaction naming
 ///   two coins pays none ("batched"). With once per coin per slot, a transaction holds at most one refund for the one
 ///   fee it pays, so a keeper key gains at most refund - 5 000 per transaction;
 /// - the vault keeps its floor after it: rent_exempt(0) + abs::RESERVE_LAMPORTS, plus Global.rent_allowance on a coin
 ///   quoted in a token (that coin's lamports are only there to pay pump's account rent; its money is the token);
-/// - the keeper's account is rent-exempt after it (a credit to a rent-paying account would fail the transaction).
+/// - the keeper's account is rent-exempt after it (a credit to a rent-paying account would fail the transaction). A
+///   keeper that holds 0 lamports and only co-signs therefore never receives a refund ("keeper rent").
 /// The refund is outside every trade's accounting: the trade's checks ran on the balances around the pump call, before
 /// it. It is counted only in Coin.total_fee_refunded, fee_refunds and last_refund_slot (the caller stores Coin).
 #[inline(never)]
@@ -1664,7 +2175,7 @@ fn fee_refund<'a>(
     if amount == 0 {
         return Ok(0);
     }
-    let why = if !keeper.is_signer || !is_keeper(g, keeper) {
+    let why = if !keeper.is_signer || !is_actor(g, coin, keeper) {
         "not keeper"
     } else if ts < g.pause_until_ts {
         "paused"
@@ -1707,6 +2218,175 @@ fn fee_refund<'a>(
     Ok(amount)
 }
 
+// ---------------------------------------------------------------- 16 fuel (keeper only, paired coins)
+
+/// Accounts: 0 keeper [s,w], 1 global, 2 coin [w], 3 vault [w], 4 ata_program, 5 PumpSwap (the target),
+///   6.. the sale's accounts at PumpSwap's compiled pool positions (ids::POOL_POS, 17 of them): market = the pair's
+///   canonical pool against WSOL [w] and its two token accounts [w], user = the vault [w], base mint = the pair
+///   (Coin.quote_mint), quote mint = WSOL, user base = Coin.vault_quote [w], user quote = ATA(vault, WSOL, SPL Token) [w]
+///   (created and closed here), base token program = Coin.quote_program, quote token program = SPL Token, System, the
+///   vault's PumpSwap volume accumulator [w], PumpSwap's global config, fee config, fee recipient [w] and event
+///   authority, PumpSwap; then (optional) the instructions sysvar as the LAST account: fuel then carries the keeper's
+///   fee refund (fee_refund, tag 16 in REFUND_TAGS).
+/// Args: allow index u8 (an active pool-sell entry, Global's or the compiled one, as trade takes it: a later PumpSwap sell
+///   generation with the same positions needs no upgrade), amount u64 (pair units to sell), limit u64 (the least the sale
+///   must bring, lamports).
+/// A paired coin's vault (Coin.quote_kind 1) holds its money in its pair token and gets no lamports from distributions,
+/// yet pays the keeper's fee refunds and pump's account rent in lamports. Fuel sells a bounded amount of the pair token
+/// for SOL in that token's own canonical pool, into the vault's lamports (the keyed heart's rule for paired coins:
+/// fees come from the coin's own rewards). Checks, in order:
+/// - top level; the keeper signs and is Global.keeper (7124); no pause (7054); quote_kind 1 (7117);
+/// - due: vault lamports < rent-exempt(0) + RESERVE_LAMPORTS + Global.rent_allowance + abs::fuel::TRIGGER_LAMPORTS
+///   (7118); spacing: the coin's first fuel, or abs::fuel::MIN_SLOTS slots after its last (7119);
+/// - the market is derived from Coin.quote_mint, never supplied (pair_pool_address, read_pair_pool: 7007), and every
+///   account of the sale is checked as a trade's (check_pump_keys with the pair as base and WSOL as quote); the coin's
+///   own mint, curve, pool and vault_base appear nowhere in it (7122), so the sale cannot touch them;
+/// - size: amount <= abs::fuel::MAX_BPS of the vault's pair tokens, and amount x max(the pool's spot, Coin.fuel_ref_q64)
+///   <= abs::fuel::MAX_LAMPORTS (7120). The reference is at least MIN_SLOTS old, so a price pushed down inside the
+///   fuel's own bundle cannot enlarge the sale (u128 / 256-bit math: a pump pair is worth less than 1 lamport a unit);
+/// - the vault creates its wSOL account (create-idempotent, the vault pays and signs), PumpSwap sells with the vault's
+///   signature, the vault closes the wSOL account into itself: every lamport of it (proceeds, its rent, anything sent
+///   there) comes back to the vault;
+/// - after: the vault System-owned with no data (7095), vault_quote as before (7096 / 7097), the wSOL account closed,
+///   tokens sold > 0 and <= amount, and what the sale brought (the vault's lamport gain + PumpSwap's volume-accumulator
+///   rent-exempt minimum when this call created it + the same for an account PumpSwap opened in this call at an
+///   appended address, together at most rent_allowance) >= limit and >= tokens sold x the
+///   pool's spot before it x (1 - abs::fuel::MAX_SLIP_BPS) (7121);
+/// - counters, the reference moved toward this sale's price by at most abs::fuel::REF_STEP_BPS, an hbF1 event, then the
+///   fee refund.
+/// Fuel does not count as the keeper being alive (keeper_alive): a heart that only fuels does not keep the fallback
+/// closed. It moves none of the coin's own market; the keeper rules R1-R5 bound the coin's trades, fuel has its own
+/// compiled bounds above.
+#[inline(never)]
+fn fuel(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
+    let p = ids::POOL_POS;
+    let a = accs(accounts, 6 + p.len as usize)?;
+    let (keeper, global, coin, vault, ata_prog, target) = (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]);
+    let ixs_sysvar = trailing_ixs_sysvar(a);
+    let rest = &a[6..a.len() - ixs_sysvar.is_some() as usize];
+    let mut r = R::new(args);
+    let (entry_ix, amount, limit) = (r.u8()? as usize, r.u64()?, r.u64()?);
+    require!(r.done(), HbError::InvalidInstruction);
+    require!(get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT, HbError::NotTopLevel);
+    let g = load_global(program_id, global)?;
+    let mut c = load_coin(program_id, coin)?;
+    let clock = Clock::get()?;
+    let (slot, ts) = (clock.slot, now_ts(&clock));
+    check_not_paused(&g, ts)?;
+    require!(keeper.is_signer, HbError::MissingSignature);
+    require!(is_actor(&g, coin, keeper), HbError::FuelKeeperOnly);
+    require!(c.quote_kind == 1, HbError::FuelNotPairCoin);
+    check_vault(program_id, &c, vault)?;
+    require!(*ata_prog.key == ATA && *target.key == PUMP_AMM, HbError::WrongProgramId);
+    // due, and spaced
+    let rent_allowance = g.rent_allowance.clamp(abs::MIN_RENT_ALLOWANCE, abs::MAX_RENT_ALLOWANCE);
+    let floor = rent_exempt(0)?.saturating_add(abs::RESERVE_LAMPORTS).saturating_add(rent_allowance);
+    require!(vault.lamports() < floor.saturating_add(abs::fuel::TRIGGER_LAMPORTS), HbError::FuelNotDue);
+    require!(c.fuels == 0 || slot >= c.last_fuel_slot.saturating_add(abs::fuel::MIN_SLOTS), HbError::FuelTooSoon);
+    // the allowlisted pool sell, at the compiled positions
+    let e = select_entry(&g, entry_ix)?;
+    require!(e.active == 1 && e.venue == 1 && e.side == 1, HbError::DiscriminatorNotAllowed);
+    require!(entry_positions_compiled(&e), HbError::IndexMapNotCompiled);
+    require!(rest.len() >= e.min_accounts as usize, HbError::NotEnoughAccounts);
+    // the market, derived from the pair; then every account of the sale, as a trade's
+    let (pool, pool_base, pool_quote) = (&rest[p.market as usize], &rest[p.market_base as usize], &rest[p.market_quote as usize]);
+    let pp = read_pair_pool(&c.quote_mint, pool, pool_base, pool_quote, HbError::WrongMarketAccount)?;
+    let (wsol_acc, _) = ata_address(vault.key, &WSOL, &SPL_TOKEN);
+    let keys = PumpKeys {
+        venue: 1, mint: c.quote_mint, base_program: c.quote_program, quote_mint: WSOL, quote_program: SPL_TOKEN,
+        user_base: c.vault_quote, user_quote: wsol_acc, market: *pool.key, market_base: pp.base, market_quote: pp.quote,
+    };
+    let own_pool = c.pool != Pubkey::default();
+    for x in rest.iter() {
+        require!(x.key != &c.mint && x.key != &c.vault_base && x.key != &c.curve && !(own_pool && x.key == &c.pool), HbError::FuelForeignAccount);
+    }
+    check_pump_keys(&keys, vault.key, rest)?;
+    // size, valued at max(spot, reference)
+    require!(amount > 0, HbError::ZeroAmount);
+    let (vault_quote, vault_wsol) = (&rest[p.user_base as usize], &rest[p.user_quote as usize]);
+    let q0 = token_amount_or_zero(vault_quote)?;
+    let p0 = price_q64(pp.rq, pp.rb)?;
+    let ref0 = c.fuel_ref_q64;
+    require!(amount as u128 * BPS <= q0 as u128 * abs::fuel::MAX_BPS as u128, HbError::FuelTooLarge);
+    require!(mul_q64(amount as u128, p0.max(ref0)) <= abs::fuel::MAX_LAMPORTS as u128, HbError::FuelTooLarge);
+
+    // ---- the sale: the vault's wSOL account (the vault pays its rent), PumpSwap's sell signed by the vault, the
+    // account closed into the vault
+    let (system, wsol_mint, spl) = (&rest[p.system as usize], &rest[p.quote_mint as usize], &rest[p.quote_token_program as usize]);
+    let acc = &rest[p.volume_acc as usize];
+    let (lam0, acc0) = (vault.lamports(), acc.lamports());
+    let appended = &rest[p.len as usize..];
+    let app_empty = if appended.is_empty() { 0 } else { appended_empty(appended) };
+    let snap_q = token_snap(vault_quote)?;
+    let bump = [c.vault_bump];
+    let mint_key = c.mint;
+    let seeds = vault_seeds(&mint_key, &bump);
+    create_ata_idempotent_signed(vault, vault_wsol, wsol_mint, system, spl, ata_prog, &seeds)?;
+    let mut data = Vec::with_capacity(8 + 16 + 4);
+    data.extend_from_slice(&e.disc);
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&limit.to_le_bytes());
+    data.extend_from_slice(&e.tail[..e.tail_len as usize]);
+    let metas = rest.iter().map(|x| AccountMeta { pubkey: *x.key, is_signer: x.key == vault.key, is_writable: x.is_writable }).collect();
+    let mut infos: Vec<AccountInfo> = rest.to_vec();
+    infos.push(target.clone());
+    invoke_signed(&Instruction { program_id: PUMP_AMM, accounts: metas, data }, &infos, &[&seeds])?;
+    token_close(spl, vault_wsol, vault, vault, &seeds)?;
+
+    // ---- after
+    require!(*vault.owner == SYSTEM && vault.data_is_empty(), HbError::VaultChangedByCpi);
+    check_vault_token_after(vault_quote, &snap_q, &c.quote_mint, vault.key, &c.quote_program)?;
+    require!(vault_wsol.lamports() == 0, HbError::VaultTokenAccountChanged);
+    // the second look at the appended accounts is part of the rule (see trade)
+    if rest.len() > p.len as usize {
+        check_appended(1, vault.key, &c.quote_mint, &WSOL, &c.vault_quote, vault_wsol.key, rest)?;
+    }
+    let q1 = token_amount_or_zero(vault_quote)?;
+    require!(q1 < q0 && q0 - q1 <= amount, HbError::FuelProceedsTooLow);
+    let spent = (q0 - q1) as u128;
+    let lam1 = vault.lamports();
+    require!(lam1 >= rent_exempt(0)?, HbError::ReserveBreached);
+    // PumpSwap's volume accumulator of the vault, when this sale created it (the vault's first PumpSwap trade): its
+    // rent-exempt minimum counts as proceeds, at most rent_allowance. Only an account PumpSwap owns, and only its rent:
+    // lamports moved to that address beyond it, or to a System account there, are not credited. The same for an account
+    // PumpSwap opened in this sale at an appended address (appended_rent); together at most rent_allowance.
+    let credit = if acc0 == 0 && *acc.owner == PUMP_AMM { acc.lamports().min(rent_exempt(acc.data_len())?) } else { 0 };
+    let credit = if app_empty != 0 { credit.saturating_add(appended_rent(appended, app_empty)?) } else { credit }.min(rent_allowance) as i128;
+    let proceeds = lam1 as i128 - lam0 as i128 + credit;
+    let floor_out = mul_q64(spent, p0).saturating_mul(BPS - abs::fuel::MAX_SLIP_BPS as u128) / BPS;
+    require!(proceeds > 0 && proceeds as u128 >= limit as u128 && proceeds as u128 >= floor_out, HbError::FuelProceedsTooLow);
+    let proceeds = proceeds as u128;
+    // the reference moves toward this sale's price, at most REF_STEP_BPS
+    let exec = (proceeds.min(u64::MAX as u128) << 64) / spent;
+    let step = abs::fuel::REF_STEP_BPS as u32;
+    let ref1 = if ref0 == 0 {
+        exec
+    } else {
+        let lo = mul_div_wide(ref0, BPS as u32 - step, BPS as u32, false).unwrap_or(0);
+        let hi = mul_div_wide(ref0, BPS as u32 + step, BPS as u32, true).unwrap_or(u128::MAX);
+        exec.clamp(lo, hi)
+    };
+    c.fuel_ref_q64 = ref1;
+    c.fuels = c.fuels.saturating_add(1);
+    c.total_fuel_quote = c.total_fuel_quote.saturating_add(spent as u64);
+    c.total_fuel_lamports = c.total_fuel_lamports.saturating_add(proceeds.min(u64::MAX as u128) as u64);
+    c.last_fuel_slot = slot;
+    // one event per fuel, `Program data: ` + base64 of "hbF1" and 96 bytes: amount, tokens sold, proceeds, accumulator
+    // rent credited, vault lamports before / after (u64 each), the pool's spot, the reference before / after (Q64 u128)
+    let mut ev = [0u8; 96];
+    for (i, v) in [amount, spent as u64, proceeds.min(u64::MAX as u128) as u64, credit as u64, lam0, lam1].iter().enumerate() {
+        ev[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    ev[48..64].copy_from_slice(&p0.to_le_bytes());
+    ev[64..80].copy_from_slice(&ref0.to_le_bytes());
+    ev[80..96].copy_from_slice(&ref1.to_le_bytes());
+    solana_program::log::sol_log_data(&[b"hbF1", &ev]);
+    msg!("hb:fuel sold={} proceeds={} credit={}", spent as u64, proceeds.min(u64::MAX as u128) as u64, credit as u64);
+    fee_refund(program_id, &g, &mut c, coin, keeper, vault, Some(system), ixs_sysvar, slot, ts)?;
+    c.store(&mut coin.try_borrow_mut_data()?);
+    Ok(())
+}
+
 // ---------------------------------------------------------------- 15 keeper_touch (keeper only)
 
 /// Accounts: keeper [s], global, coin [w]; optional: 3 vault [w], 4 system, 5 instructions sysvar (the fee refund
@@ -1725,7 +2405,7 @@ fn keeper_touch(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     let clock = Clock::get()?;
     check_not_paused(&g, now_ts(&clock))?;
     require!(caller.is_signer, HbError::MissingSignature);
-    require!(is_keeper(&g, caller), HbError::TouchKeeperOnly);
+    require!(is_actor(&g, coin, caller), HbError::TouchKeeperOnly);
     // a touch is real work for the coin only when it is due: at least half of fallback_after_slots since the
     // keeper's last trade, burn or touch. Only such a touch carries the fee refund, and only with the vault [w] and the
     // System program passed as accounts 3 and 4 (optional; a wrong vault there skips the refund, never the touch).
@@ -1740,5 +2420,178 @@ fn keeper_touch(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
         }
     }
     c.store(&mut coin.try_borrow_mut_data()?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 17 set_coin_signer (keeper or config_admin)
+
+/// Accounts: 0 authority [s] (Global.keeper or Global.config_admin; it need not be the fee payer and may hold no
+///   lamports), 1 global, 2 coin [w]; op 1 only: 3 program_data (the upgrade-authority check), 4 the new signer [s].
+/// Args: op u8 (1 = name, 0 = clear), gen u16 (the sender's derivation counter: a record, nothing reads it), then
+///   optionally epoch u32 (op 1: the Global.signer_epoch the sender derived the key for; refused 7137 when it is not
+///   the current one, so a key derived before a set_global kind 0 / 14 is never named after it. Ignored by op 0).
+/// Names the coin's own signer (Coin.signer): the one key besides Global.keeper that may act for THIS coin (is_actor)
+/// while Coin.signer_epoch equals Global.signer_epoch. Moves no money, pays and blocks no fee refund (not in
+/// REFUND_TAGS) and does not count as the keeper being alive.
+/// - op 0 (clear) by the keeper or config_admin always lands: no pause check, no top-level check, no condition on the
+///   coin's funds, counters or fallback. It only removes power, so a leaked signer can be switched off at any moment,
+///   also during a pause and whatever the leaked key did first.
+/// - op 1 (name): top level (7051); refused while a pause runs (7054; lift the pause first); the new signer signed
+///   (7126: the sender holds the key, and it is not a PDA); it is a System account with no data (7130: it must be able
+///   to pay fees); it is none of the default key, Global.keeper, config_admin, the burner, infra, the upgrade authority,
+///   Coin.creator, Coin.legacy_wallet (7127).
+/// Both write signer, signer_epoch = Global.signer_epoch, signer_gen, signer_set_slot and reset signer_funded_gen
+/// (fund_signer's generation count). They never touch signer_fund_day / signer_fund_day_sum: a new name does not
+/// reopen the coin's funding day. The coin's signer cannot call this (7125), for its own coin or any other.
+/// Event: `Program data: ` + base64 of "hbS1" and 48 bytes: op u8, 1 zero byte, gen u16, epoch u32, the signer (32;
+/// zero when cleared), slot u64.
+#[inline(never)]
+fn set_coin_signer(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
+    let a = accs(accounts, 3)?;
+    let (auth, global, coin) = (&a[0], &a[1], &a[2]);
+    let mut r = R::new(args);
+    let (op, gen) = (r.u8()?, r.u16()?);
+    let epoch = if r.done() { None } else { Some(r.u32()?) };
+    require!(r.done() && op <= 1, HbError::InvalidInstruction);
+    let g = load_global(program_id, global)?;
+    let c = load_coin(program_id, coin)?;
+    let mut s = CoinSigner::load(&coin.try_borrow_data()?)?;
+    require!(auth.is_signer, HbError::MissingSignature);
+    let by_keeper = g.keeper != Pubkey::default() && *auth.key == g.keeper;
+    let by_admin = g.config_admin != Pubkey::default() && *auth.key == g.config_admin;
+    require!(by_keeper || by_admin, HbError::SignerAuthorityOnly);
+    let clock = Clock::get()?;
+    if op == 1 {
+        require!(get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT, HbError::NotTopLevel);
+        check_not_paused(&g, now_ts(&clock))?;
+        if let Some(e) = epoch {
+            require!(e == g.signer_epoch, HbError::SignerEpochMismatch);
+        }
+        require!(a.len() >= 5, HbError::NotEnoughAccounts);
+        let (program_data, new) = (&a[3], &a[4]);
+        require!(new.is_signer, HbError::SignerMustSign);
+        require!(*new.owner == SYSTEM && new.data_is_empty() && !new.executable, HbError::WrongSignerAccount);
+        let k = *new.key;
+        let ua = upgrade_authority(program_id, program_data)?;
+        require!(
+            k != Pubkey::default() && k != g.keeper && k != g.config_admin && k != g.burner && k != g.infra && Some(k) != ua
+                && k != c.creator && k != c.legacy_wallet,
+            HbError::SignerRoleConflict
+        );
+        s.signer = k;
+    } else {
+        s.signer = Pubkey::default();
+    }
+    s.signer_epoch = g.signer_epoch;
+    s.signer_gen = gen;
+    s.signer_set_slot = clock.slot;
+    s.signer_funded_gen = 0;
+    // the record only (Coin 920..1008): nothing else of Coin is written
+    s.store(&mut coin.try_borrow_mut_data()?);
+    let mut ev = [0u8; 48];
+    ev[0] = op;
+    ev[2..4].copy_from_slice(&gen.to_le_bytes());
+    ev[4..8].copy_from_slice(&g.signer_epoch.to_le_bytes());
+    ev[8..40].copy_from_slice(s.signer.as_ref());
+    ev[40..48].copy_from_slice(&clock.slot.to_le_bytes());
+    solana_program::log::sol_log_data(&[b"hbS1", &ev]);
+    msg!("hb:signer op={} gen={} epoch={}", op, gen, g.signer_epoch);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 18 fund_signer (keeper or the coin's signer)
+
+/// The most a coin's signer may hold right after fund_signer: its own rent-exempt minimum, the rent of a wSOL account
+/// (165 bytes, the largest account a signer opens) and abs::signer::FLOAT_EXTRA. Written in rents, so it moves with
+/// the cluster's rent.
+fn signer_cap() -> Result<u64, ProgramError> {
+    Ok(rent_exempt(0)?.saturating_add(rent_exempt(abs::signer::WSOL_ACCOUNT_LEN)?).saturating_add(abs::signer::FLOAT_EXTRA))
+}
+
+/// Accounts: 0 actor [s, w] (Global.keeper, or this coin's live signer), 1 global, 2 coin [w], 3 vault [w],
+///   4 signer [w] (= Coin.signer; may be the same account as 0), 5 system, 6 (optional) the instructions sysvar LAST
+///   (the fee refund, tag 18 in REFUND_TAGS).
+/// Args: amount u64 (lamports).
+/// The vault pays its own coin's signer, the key written in Coin.signer and no other address, SOL for network fees.
+/// Checks, in order:
+/// - top level (7051); no pause (7054); the actor signed (7052) and is an actor of this coin (7128: not config_admin,
+///   not a stranger, not another coin's signer); the coin has a live signer (7129); account 4 is Coin.signer, a System
+///   account with no data (7130); the System program (7010); the coin's vault (7004 / 7027);
+/// - the coin is quoted in SOL or in a pump coin (quote_kind 1): a coin quoted in a Global-slot token (USDC / WBTC) has
+///   no lamport source and is refused (7132);
+/// - the public fallback is closed (7131: once it is open the vault's SOL is for its buy-and-burn). fund_signer does
+///   not count as the keeper being alive, so it never keeps the fallback shut;
+/// - amount > 0 (7045); at most one fund per coin per slot (7136);
+/// - the signer's balance after it lies in rent-exempt(0) ..= signer_cap() (7133);
+/// - the vault keeps its floor: rent-exempt(0) + RESERVE_LAMPORTS, plus Global.rent_allowance on a coin quoted in a
+///   token (7132);
+/// - per coin and cluster-clock (UTC) day at most abs::signer::DAY_FLOATS caps (7134). The day only moves forward: a
+///   clock that steps back keeps the stored day and its sum. Naming or clearing a signer does not reset it;
+/// - since the signer was last named or cleared at most abs::signer::GEN_FLOATS caps (7135).
+/// Then the System transfer vault -> signer (signed by the vault), the counters, an event, and the fee refund to the
+/// actor under every rule of fee_refund (a fund that leaves the vault at its floor skips it: "floor").
+/// Event: `Program data: ` + base64 of "hbS2" and 56 bytes: amount, the signer's lamports after, the vault's lamports
+/// after the transfer (before the refund), the day's sum, the generation's sum, the coin's total (u64 each), day u32,
+/// the number of funds u32.
+#[inline(never)]
+fn fund_signer(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
+    let a = accs(accounts, 6)?;
+    let (actor, global, coin, vault, signer, system) = (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]);
+    let mut r = R::new(args);
+    let amount = r.u64()?;
+    require!(r.done(), HbError::InvalidInstruction);
+    require!(get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT, HbError::NotTopLevel);
+    let g = load_global(program_id, global)?;
+    let mut c = load_coin(program_id, coin)?;
+    let mut s = CoinSigner::load(&coin.try_borrow_data()?)?;
+    let clock = Clock::get()?;
+    let (slot, ts) = (clock.slot, now_ts(&clock));
+    check_not_paused(&g, ts)?;
+    require!(actor.is_signer, HbError::MissingSignature);
+    require!(is_actor(&g, coin, actor), HbError::SignerFundActorOnly);
+    require!(signer_live(&g, &s), HbError::NoLiveSigner);
+    require!(*signer.key == s.signer && *signer.owner == SYSTEM && signer.data_is_empty() && !signer.executable, HbError::WrongSignerAccount);
+    require!(*system.key == SYSTEM, HbError::WrongProgramId);
+    check_vault(program_id, &c, vault)?;
+    require!(c.quote_is_sol == 1 || c.quote_kind == 1, HbError::SignerFundFloor);
+    require!(!fallback_is_open(&g, &c, slot, ts), HbError::SignerFundFallbackOpen);
+    require!(amount > 0, HbError::ZeroAmount);
+    require!(s.signer_funds == 0 || slot > s.last_signer_fund_slot, HbError::SignerFundTooSoon);
+    let cap = signer_cap()?;
+    let after = signer.lamports().saturating_add(amount);
+    require!(after >= rent_exempt(0)? && after <= cap, HbError::SignerFloatOutOfRange);
+    // the vault's floor, as the fee refund counts it (a coin quoted in a token keeps rent_allowance too)
+    let mut floor = rent_exempt(0)?.saturating_add(abs::RESERVE_LAMPORTS);
+    if c.quote_is_sol == 0 {
+        floor = floor.saturating_add(g.rent_allowance.clamp(abs::MIN_RENT_ALLOWANCE, abs::MAX_RENT_ALLOWANCE));
+    }
+    require!(vault.lamports() >= floor.saturating_add(amount), HbError::SignerFundFloor);
+    // the coin's cluster-clock day (forward only) and the current signer's lifetime
+    let today = (ts / abs::signer::DAY_SECS).min(u32::MAX as u64) as u32;
+    let (day, day_sum) = if today > s.signer_fund_day { (today, 0) } else { (s.signer_fund_day, s.signer_fund_day_sum) };
+    require!(day_sum.saturating_add(amount) <= cap.saturating_mul(abs::signer::DAY_FLOATS), HbError::SignerFundDayCap);
+    require!(s.signer_funded_gen.saturating_add(amount) <= cap.saturating_mul(abs::signer::GEN_FLOATS), HbError::SignerFundGenCap);
+    let bump = [c.vault_bump];
+    let mint = c.mint;
+    system_transfer_signed(system, vault, signer, amount, &[&vault_seeds(&mint, &bump)])?;
+    s.signer_fund_day = day;
+    s.signer_fund_day_sum = day_sum.saturating_add(amount);
+    s.signer_funded_gen = s.signer_funded_gen.saturating_add(amount);
+    s.signer_funded_total = s.signer_funded_total.saturating_add(amount);
+    s.signer_funds = s.signer_funds.saturating_add(1);
+    s.last_signer_fund_slot = slot;
+    let mut ev = [0u8; 56];
+    for (i, v) in [amount, signer.lamports(), vault.lamports(), s.signer_fund_day_sum, s.signer_funded_gen, s.signer_funded_total].iter().enumerate() {
+        ev[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    ev[48..52].copy_from_slice(&day.to_le_bytes());
+    ev[52..56].copy_from_slice(&s.signer_funds.to_le_bytes());
+    solana_program::log::sol_log_data(&[b"hbS2", &ev]);
+    msg!("hb:signer_fund {} day={} gen={}", amount, s.signer_fund_day_sum, s.signer_funded_gen);
+    // the fee refund, to the actor, as after a trade (it reads the name from the account: unchanged by a fund)
+    fee_refund(program_id, &g, &mut c, coin, actor, vault, Some(system), trailing_ixs_sysvar(a), slot, ts)?;
+    let mut d = coin.try_borrow_mut_data()?;
+    c.store(&mut d);
+    s.store(&mut d);
     Ok(())
 }

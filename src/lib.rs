@@ -5,6 +5,7 @@ pub mod error;
 pub mod ids;
 pub mod policy;
 pub mod processor;
+pub mod rules;
 pub mod state;
 pub mod util;
 

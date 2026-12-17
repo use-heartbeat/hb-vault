@@ -1,6 +1,9 @@
 //! Every check in hb_vault fails with its own named error. Codes start at 7000 so they do not collide with
 //! pump's (6000-6199) or with the runtime's built-in errors in a transaction log.
 //! Codes 7033, 7064, 7066, 7071, 7090, 7091, 7092, 7100 and 7102 are retired and stay reserved (not reused).
+//! 7018, 7049, 7099 and 7113 are defined but never raised in this version; their numbers stay reserved too.
+//! Since the per-coin signer (16.12.2026), the "keeper only" errors 7016, 7093, 7105 and 7124 keep their names; they
+//! now mean "neither the keeper nor this coin's live signer" (processor::is_actor).
 use solana_program::program_error::ProgramError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +25,7 @@ pub enum HbError {
     AlreadyInitialized = 7013,
     NotUpgradeAuthority = 7014,
     NotAdmin = 7015,
+    /// trade by neither the keeper nor this coin's live signer while the fallback is closed
     NotKeeperAndFallbackClosed = 7016,
     ValueOutOfBounds = 7017,
     RegistrationPaused = 7018, // not raised in this version
@@ -38,7 +42,7 @@ pub enum HbError {
     CurveNotComplete = 7029,
     DiscriminatorNotAllowed = 7030,
     AccountIndexMismatch = 7031,
-    /// a fallback buy less than abs::FALLBACK_MIN_INTERVAL_SLOTS after the coin's last trade (keeper trades have no interval)
+    /// a fallback buy less than abs::FALLBACK_MIN_INTERVAL_SLOTS after the coin's last trade (keeper trades have none; they are counted per slot by R4)
     TooSoon = 7032,
     ConservationBroken = 7034,
     SpentMoreThanAllowed = 7035,
@@ -50,7 +54,7 @@ pub enum HbError {
     PriceImpactTooHigh = 7039,
     ExecutionPriceTooBad = 7040,
     /// a fallback buy would take the fallback's buys in the rolling day over abs::FALLBACK_DAILY_BPS_OF_VAULT of the
-    /// vault's quote before them (keeper trades have no daily cap)
+    /// vault's quote before them (keeper trades have no daily cap; R5 bounds their volume per minute)
     DailyCapReached = 7041,
     /// a trade that took lamports left the vault under rent-exempt + abs::RESERVE_LAMPORTS, or wrap would
     ReserveBreached = 7042,
@@ -97,8 +101,10 @@ pub enum HbError {
     /// a fixed account of the pump instruction (program, global, event authority, fee config, token programs, System,
     /// quote mint, the vault's volume accumulator) is not the compiled key at its compiled position
     WrongFixedAccount = 7073,
-    /// a pump / PumpSwap-owned account (another pool or curve, for instance) or a token account of the coin's base or
-    /// quote mint at a position where the instruction takes none
+    /// inside the instruction's 17 positions: a pump / PumpSwap-owned account or a token account at a position that
+    /// takes none. After them (processor::check_appended, before and after the pump call): a curve or a pool, a pinned
+    /// pump account a second time, a pump account with no type passed writable, or a token account that is not a
+    /// listed fee recipient's of the quote mint
     ForeignMarketAccount = 7074,
     // ---- legacy wallets and registration
     /// a classic SPL-Token mint (pump create v1): trade, burn and the compiled pump positions are Token-2022 only
@@ -138,8 +144,8 @@ pub enum HbError {
     /// poke: the account given as the instructions sysvar is not Sysvar1nstructions1111111111111111111111111
     WrongInstructionsSysvar = 7089,
     // ---- fallback and clocks
-    /// burn (instruction 4) by anyone but the keeper. A fallback caller burns only what its own buy got, inside that
-    /// same trade instruction, never the vault's standing stock
+    /// burn (instruction 4) by anyone but the keeper or the coin's live signer. A fallback caller burns only what its
+    /// own buy got, inside that same trade instruction, never the vault's standing stock
     BurnKeeperOnly = 7093,
     /// a fallback trade when pause time lies since the keeper's last action and less than fallback_after_slots x
     /// abs::FALLBACK_PAUSE_MS_PER_SLOT ms of unpaused clock time has passed since that action: the fallback's clock
@@ -169,12 +175,98 @@ pub enum HbError {
     /// register_coin: a shareholder pump's distribution can never pay (executable, a reserved account key, owned by the
     /// sysvar owner or the native loader); the distribution would fail for every shareholder, the vault's share included
     ShareholderUnpayable = 7104,
-    /// keeper_touch: only the keeper may call it
+    /// keeper_touch: only the keeper (since the per-coin signer: or this coin's live signer) may call it
     TouchKeeperOnly = 7105,
     // ---- fee refund
     /// wrap by anyone but Global.keeper would leave less than the floor + abs::REFUND_BUFFER_LAMPORTS of unwrapped
     /// lamports while the refund is on
     WrapIntoRefundBuffer = 7106,
+    // ---- bounds on keeper trades (rules.rs). Fallback trades never raise them.
+    /// set_global kind 13: a rule value outside its compiled range (rules::hard)
+    RulesOutOfBounds = 7107,
+    /// R4: more keeper trades of the coin in this slot than the rule allows
+    SlotTradesExceeded = 7108,
+    /// R1: the trade's average price, fees included, is worse than the market's spot before it by more than the rule
+    /// allows
+    FillTooFarFromSpot = 7109,
+    /// R2: the vault's own price moves in this slot, summed, exceed the rule
+    SlotImpactTooHigh = 7110,
+    /// R3: value at stake x deviation from the earlier-slot reference beyond the free band, summed over this slot,
+    /// exceeds the rule's share of the market's depth
+    ExcessOverReference = 7111,
+    /// R5: the keeper's volume bucket (a share of the market's depth per 60 s) is full
+    RunawayVolume = 7112,
+    /// Not raised: a market state the rules cannot read lets the keeper's trade through unchecked (event hbR0). The
+    /// number stays reserved.
+    PoolStateUnreadable = 7113,
+    // ---- paired coins (a coin quoted in a graduated pump coin, Coin.quote_kind 1) and fuel
+    /// register_coin / register_legacy: the curve's quote is a token on no Global slot, and its mint fails the pair
+    /// rule: not SPL Token / Token-2022 or not the given quote program, not initialized, a mint or freeze authority set,
+    /// the Token-2022 native mint, an SPL mint other than 82 bytes, or a Token-2022 extension other than 18
+    /// MetadataPointer / 19 TokenMetadata
+    QuoteMintNotAccepted = 7114,
+    /// register_coin / register_legacy (pair rule): the quote's canonical PumpSwap pool against WSOL (pump's migration
+    /// PDA) or one of its two token accounts was not passed among the accounts from 14 on, or it is not that pool
+    /// (owner, discriminator, base mint = the quote, quote mint = WSOL, not mayhem / cashback, a positive price)
+    QuoteMarketMissing = 7115,
+    /// register_coin / register_legacy (pair rule): the coin's curve is shorter than ids::curve_layout::PAIR_MIN_LEN,
+    /// its depth is not 1, its initial virtual quote reserves are 0, or on a curve that is not complete
+    /// virtual quote != initial + real quote (a moved pump field fails closed)
+    QuoteScaleUnreadable = 7116,
+    /// fuel on a coin that is not quoted in a pump coin (SOL coins and Global-slot coins)
+    FuelNotPairCoin = 7117,
+    /// fuel while the vault holds at least its token floor + abs::fuel::TRIGGER_LAMPORTS
+    FuelNotDue = 7118,
+    /// fuel less than abs::fuel::MIN_SLOTS after the coin's last fuel
+    FuelTooSoon = 7119,
+    /// fuel of more than abs::fuel::MAX_BPS of the vault's pair tokens, or worth more than abs::fuel::MAX_LAMPORTS at
+    /// max(the pool's spot, the coin's fuel reference)
+    FuelTooLarge = 7120,
+    /// fuel: what the sale brought (lamports gained + the first sale's PumpSwap accumulator rent) is under `limit` or
+    /// under the tokens sold x the pool's spot x (1 - abs::fuel::MAX_SLIP_BPS), or the sale moved no tokens / more
+    /// than `amount`
+    FuelProceedsTooLow = 7121,
+    /// fuel: the coin's own mint, curve, pool or vault_base account appears among the sale's accounts
+    FuelForeignAccount = 7122,
+    /// register_coin / register_legacy (pair rule): the curve's initial virtual quote reserves (the coin's quote_scale,
+    /// the value of 30 SOL in the pair at create) lie more than abs::QUOTE_SCALE_BAND times away from 30 SOL at the
+    /// pair pool's spot now
+    QuoteScaleOutOfBand = 7123,
+    /// fuel signed by anyone but Global.keeper or the coin's live signer (since the per-coin signer: "an actor")
+    FuelKeeperOnly = 7124,
+    // ---- the coin's own signer (Coin.signer, set_coin_signer tag 17) and its float (fund_signer tag 18)
+    /// set_coin_signer signed by anyone but Global.keeper or Global.config_admin (the coin's signer, a stranger, the
+    /// upgrade authority)
+    SignerAuthorityOnly = 7125,
+    /// set_coin_signer op 1: the new signer (account 4) did not sign the transaction
+    SignerMustSign = 7126,
+    /// set_coin_signer op 1: the new signer is the default key, Global.keeper, config_admin, the burner, infra, the
+    /// upgrade authority, Coin.creator or Coin.legacy_wallet
+    SignerRoleConflict = 7127,
+    /// fund_signer signed by anyone but an actor of this coin (Global.keeper, or this coin's live signer)
+    SignerFundActorOnly = 7128,
+    /// fund_signer on a coin with no live signer (none named, or named before the last bump of Global.signer_epoch)
+    NoLiveSigner = 7129,
+    /// fund_signer: account 4 is not Coin.signer, or not a System account with no data; set_coin_signer op 1: the new
+    /// signer is not a System account with no data (a fee payer must be one)
+    WrongSignerAccount = 7130,
+    /// fund_signer while the public fallback is open (the vault's SOL is then for its buy-and-burn)
+    SignerFundFallbackOpen = 7131,
+    /// fund_signer would leave the vault under its floor (rent-exempt(0) + RESERVE_LAMPORTS, plus rent_allowance on a
+    /// coin quoted in a token), or the coin is quoted in a Global-slot token (USDC / WBTC: no lamport source)
+    SignerFundFloor = 7132,
+    /// fund_signer would leave the signer under rent-exempt(0) or over the cap (abs::signer: its own rent + the rent
+    /// of a wSOL account + FLOAT_EXTRA)
+    SignerFloatOutOfRange = 7133,
+    /// fund_signer over abs::signer::DAY_FLOATS caps in the coin's cluster-clock (UTC) day
+    SignerFundDayCap = 7134,
+    /// fund_signer over abs::signer::GEN_FLOATS caps since the coin's signer was last named or cleared
+    SignerFundGenCap = 7135,
+    /// a second fund_signer of the coin in the same slot
+    SignerFundTooSoon = 7136,
+    /// set_coin_signer op 1 with the optional epoch argument: it is not Global.signer_epoch (the sender derived the key
+    /// for an epoch that has since been ended by set_global kind 0 / 14; naming it would bring an ended key back)
+    SignerEpochMismatch = 7137,
 }
 
 impl From<HbError> for ProgramError {

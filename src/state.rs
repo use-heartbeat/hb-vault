@@ -53,7 +53,7 @@ pub struct QuoteEntry {
 }
 pub const QUOTE_LEN: usize = 32;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Global {
     pub version: u8,
     pub bump: u8,
@@ -64,8 +64,8 @@ pub struct Global {
     pub burner: Pubkey,
     /// the infrastructure fund: receives a legacy coin's infra share. Fixed at `init_global`.
     pub infra: Pubkey,
-    /// emergency pause: `trade`, `burn` and `keeper_touch` refused while `unix_timestamp < pause_until_ts`. Expires
-    /// by itself.
+    /// emergency pause: `trade`, `burn`, `keeper_touch`, `fuel`, `fund_signer` and the keeper's naming of a coin's
+    /// signer (set_coin_signer op 1) refused while `unix_timestamp < pause_until_ts`. Expires by itself.
     pub pause_until_ts: u64,
     pub fallback_after_slots: u64,
     /// poke spacing (the samples feed the fallback's band only)
@@ -85,6 +85,25 @@ pub struct Global {
     /// transaction on its coin (processor::fee_refund), at most once per coin per slot. 0 = off. Set at init_global and
     /// by set_global kind 12, inside 0..=abs::MAX_FEE_REFUND_LAMPORTS.
     pub fee_refund_lamports: u64,
+    /// The bounds on keeper trades (appended at byte 626, rules.rs): [version][rule set in force][pending looser set]
+    /// [its unix time]. Version 0 (all zero, as on the live Global before this field existed) = the compiled defaults.
+    /// Written by set_global kind 13 only.
+    pub rules: [u8; crate::rules::RULES_LEN],
+    /// The coins' signers (appended at byte 722): a coin's signer acts only while its Coin.signer_epoch equals this.
+    /// +1 (saturating) at every set_global kind 0 (a new keeper) and kind 14 (switch every coin's signer off), so one
+    /// config_admin transaction ends every coin's signer at once. Zero on the live Global before this field existed;
+    /// at u32::MAX no coin's signer is live (processor::signer_live).
+    pub signer_epoch: u32,
+}
+
+impl Default for Global {
+    fn default() -> Self {
+        Global {
+            version: 0, bump: 0, config_admin: Pubkey::default(), keeper: Pubkey::default(), burner: Pubkey::default(), infra: Pubkey::default(),
+            pause_until_ts: 0, fallback_after_slots: 0, poke_min_slots: 0, rent_allowance: 0, quotes: Default::default(), allow: Default::default(),
+            pause_start_ts: 0, paused_secs_closed: 0, fee_refund_lamports: 0, rules: [0; crate::rules::RULES_LEN], signer_epoch: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +126,7 @@ pub struct Coin {
     pub vault_quote: Pubkey,
     /// sigma = the pool's virtual quote + protocol fees + creator fees at migrate_venue (or repin_pool /
     /// recentre_pool). Every pool read of `poke` and of the fallback requires the live sigma to match it, scaled by the
-    /// LP supply. Keeper trades read no pool state.
+    /// LP supply. The keeper rules check it loosely (rules::market).
     pub pool_sigma: u64,
     /// the pool's LP supply when `pool_sigma` was pinned; 0 on the curve
     pub pool_lp_supply: u64,
@@ -137,7 +156,7 @@ pub struct Coin {
     pub last_poke_slot: u64,
     /// samples (pokes) since the reference was last seeded; a fallback buy needs abs::MIN_REF_SAMPLES of them
     pub poke_count: u32,
-    /// market reserves after the last fallback trade (layer 2 may read them; keeper trades read no reserves)
+    /// market reserves after the last fallback trade (the keeper rules keep their own state in `policy`)
     pub last_seen_rq: u64,
     pub last_seen_rb: u64,
     /// price EMA fed by `poke`, quote per base scaled by 2^64 (processor::ema_step). Seeded at register_coin and reset
@@ -148,7 +167,8 @@ pub struct Coin {
     pub ref_last_q64: u128,
     pub ref_prev1_q64: u128,
     pub ref_prev2_q64: u128,
-    /// layer 2: reserved, zero-filled; `policy[0]` will be its version
+    /// The keeper rules' per-coin state (rules::st, bytes 0..94 of the block; the rest reserved, zero). All zero on a
+    /// coin registered before the rules: version 1 is written at its first keeper trade, with no reference yet.
     pub policy: [u8; POLICY_LEN],
     /// legacy coin (register_legacy): its fee share points at `legacy_wallet`, not at the vault
     pub legacy: u8,
@@ -170,6 +190,94 @@ pub struct Coin {
     pub total_fee_refunded: u64,
     /// how many refunds were paid
     pub fee_refunds: u64,
+    // ---- paired coins (appended at byte 856). Zero on every coin registered before them (SOL and Global-slot coins
+    // keep zeros: quote_kind 0).
+    /// the curve's initial virtual quote reserves at registration (the value of 30 SOL in the pair at create), a pair's
+    /// unit: the fallback's per-buy floor is quote_scale / abs::PAIR_FALLBACK_FLOOR_DIVISOR. 0 unless quote_kind 1.
+    pub quote_scale: u64,
+    /// 0 = SOL or a Global-slot mint (USDC / WBTC); 1 = a graduated pump coin quoted in SOL (the pair rule of
+    /// register_inner), which fuel serves
+    pub quote_kind: u8,
+    /// the curve's quote-chain depth at registration (1 for every pair)
+    pub quote_depth: u8,
+    /// fuel counters: calls, pair tokens sold, lamports they brought (gained + the first sale's accumulator rent)
+    pub fuels: u64,
+    pub total_fuel_quote: u64,
+    pub total_fuel_lamports: u64,
+    /// the slot of the last fuel (meaningful once fuels > 0); the next waits abs::fuel::MIN_SLOTS
+    pub last_fuel_slot: u64,
+    /// the fuel reference, lamports per pair unit (Q64): seeded at registration with the pair pool's spot, then moved
+    /// toward each fuel's execution price by at most abs::fuel::REF_STEP_BPS. A fuel's size cap is valued at
+    /// max(the pool's spot, this), so a price pushed down inside one bundle cannot enlarge it.
+    pub fuel_ref_q64: u128,
+}
+
+/// The coin's own signer: Coin bytes 920..1008 (COIN_SIGNER_OFFSET), appended in bytes that were reserved and zero on
+/// every coin registered before it (zero = no signer, the keeper only). It is a record of its own, not part of
+/// `Coin`: Coin::load does not read these bytes and Coin::store does not write them, so every instruction that existed
+/// before costs what it did. Only set_coin_signer (tag 17) and fund_signer (tag 18) write it (CoinSigner::store);
+/// processor::is_actor reads the key and the epoch straight from the account, and only for a caller that is not the
+/// keeper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoinSigner {
+    /// 920: the key that may act for this coin as the keeper does (processor::is_actor) while signer_epoch equals
+    /// Global.signer_epoch; default = none
+    pub signer: Pubkey,
+    /// 952: Global.signer_epoch when the signer was named (or cleared)
+    pub signer_epoch: u32,
+    /// 956: the heart's derivation counter of the signer, as set_coin_signer was given it (a record: nothing reads it).
+    /// 958..960 reserved, zero
+    pub signer_gen: u16,
+    /// 960: the slot of the last set_coin_signer (a record)
+    pub signer_set_slot: u64,
+    /// 968: lamports the vault paid the signer since it was last named or cleared (fund_signer; set_coin_signer resets
+    /// it): at most abs::signer::GEN_FLOATS caps
+    pub signer_funded_gen: u64,
+    /// 976: lamports the vault paid any signer of this coin (a record)
+    pub signer_funded_total: u64,
+    /// 984: the slot of the last fund_signer (meaningful once signer_funds > 0): at most one per coin per slot
+    pub last_signer_fund_slot: u64,
+    /// 992: the cluster clock's unix day (unix_timestamp / 86 400) of signer_fund_day_sum; it only moves forward
+    pub signer_fund_day: u32,
+    /// 996: how many fund_signer calls were paid (a record)
+    pub signer_funds: u32,
+    /// 1000: lamports paid on signer_fund_day: at most abs::signer::DAY_FLOATS caps. set_coin_signer does not reset it.
+    pub signer_fund_day_sum: u64,
+}
+pub const COIN_SIGNER_OFFSET: usize = 920;
+pub const COIN_SIGNER_LEN: usize = 88;
+impl CoinSigner {
+    /// `d`: the whole data of a Coin account the caller has loaded (owner, PDA and discriminator checked).
+    pub fn load(d: &[u8]) -> Result<CoinSigner, ProgramError> {
+        let mut r = R::new(d.get(COIN_SIGNER_OFFSET..COIN_SIGNER_OFFSET + COIN_SIGNER_LEN).ok_or(HbError::BadAccountData)?);
+        Ok(CoinSigner {
+            signer: r.key()?,
+            signer_epoch: r.u32()?,
+            signer_gen: {
+                let g = r.u16()?;
+                r.take(2)?; // reserved
+                g
+            },
+            signer_set_slot: r.u64()?,
+            signer_funded_gen: r.u64()?,
+            signer_funded_total: r.u64()?,
+            last_signer_fund_slot: r.u64()?,
+            signer_fund_day: r.u32()?,
+            signer_funds: r.u32()?,
+            signer_fund_day_sum: r.u64()?,
+        })
+    }
+    pub fn store(&self, d: &mut [u8]) {
+        let mut w = W::new(&mut d[COIN_SIGNER_OFFSET..COIN_SIGNER_OFFSET + COIN_SIGNER_LEN]);
+        w.key(&self.signer);
+        w.u32(self.signer_epoch);
+        w.u16(self.signer_gen);
+        w.bytes(&[0u8; 2]);
+        for v in [self.signer_set_slot, self.signer_funded_gen, self.signer_funded_total, self.last_signer_fund_slot] { w.u64(v); }
+        w.u32(self.signer_fund_day);
+        w.u32(self.signer_funds);
+        w.u64(self.signer_fund_day_sum);
+    }
 }
 pub const WINDOW_N: usize = crate::ids::abs::WINDOW_BUCKETS;
 
@@ -238,6 +346,8 @@ impl Global {
         g.pause_start_ts = r.u64()?;
         g.paused_secs_closed = r.u64()?;
         g.fee_refund_lamports = r.u64()?;
+        g.rules = r.arr()?;
+        g.signer_epoch = r.u32()?;
         Ok(g)
     }
     pub fn store(&self, d: &mut [u8]) {
@@ -250,6 +360,8 @@ impl Global {
         w.u64(self.pause_start_ts);
         w.u64(self.paused_secs_closed);
         w.u64(self.fee_refund_lamports);
+        w.bytes(&self.rules);
+        w.u32(self.signer_epoch);
     }
     pub fn quote(&self, mint: &Pubkey) -> Option<&QuoteEntry> {
         self.quotes.iter().find(|q| q.mint == *mint && *mint != Pubkey::default())
@@ -280,8 +392,22 @@ impl Coin {
             last_refund_slot: r.u64()?,
             total_fee_refunded: r.u64()?,
             fee_refunds: r.u64()?,
+            quote_scale: r.u64()?,
+            quote_kind: r.u8()?,
+            quote_depth: {
+                let d = r.u8()?;
+                r.take(6)?; // reserved
+                d
+            },
+            fuels: r.u64()?,
+            total_fuel_quote: r.u64()?,
+            total_fuel_lamports: r.u64()?,
+            last_fuel_slot: r.u64()?,
+            fuel_ref_q64: r.u128()?,
         })
     }
+    /// Writes bytes 0..920 only: the signer record behind them (CoinSigner, 920..1008) and the reserved bytes stay as
+    /// they are.
     pub fn store(&self, d: &mut [u8]) {
         let mut w = W::new(d);
         w.bytes(&COIN_DISC); w.u8(self.version); w.u8(self.bump); w.u8(self.vault_bump); w.u8(self.venue); w.u8(self.quote_is_sol);
@@ -299,6 +425,12 @@ impl Coin {
         w.u64(self.last_refund_slot);
         w.u64(self.total_fee_refunded);
         w.u64(self.fee_refunds);
+        w.u64(self.quote_scale);
+        w.u8(self.quote_kind);
+        w.u8(self.quote_depth);
+        w.bytes(&[0u8; 6]);
+        for v in [self.fuels, self.total_fuel_quote, self.total_fuel_lamports, self.last_fuel_slot] { w.u64(v); }
+        w.u128(self.fuel_ref_q64);
     }
 }
 
@@ -306,11 +438,20 @@ impl Coin {
 /// pool_lp_supply 309, creator 317, the 12 u64 counters / slots 349..445 (total_buy_quote 349 ... last_poke_slot 437),
 /// poke_count 445, last_seen_rq 449, last_seen_rb 457, ema 465, ref_last 481, ref_prev1 497, ref_prev2 513,
 /// policy 529, legacy 729, legacy bps 730 / 732, legacy_wallet 734, win_index 766, win_fb 774..830, vault_share_bps 830 (u16),
-/// fee refund: last_refund_slot 832, total_fee_refunded 840, fee_refunds 848; 856 bytes used.
-/// Global: fee_refund_lamports at 618; 626 bytes used.
-pub const fn coin_bytes_used() -> usize { 8 + 5 + 9 * 32 + 8 + 8 + 32 + 12 * 8 + 4 + 8 + 8 + 4 * 16 + POLICY_LEN + 5 + 32 + 8 + WINDOW_N * 8 + 2 + 3 * 8 }
-pub const fn global_bytes_used() -> usize { 8 + 2 + 4 * 32 + 4 * 8 + MAX_QUOTES * QUOTE_LEN + MAX_ALLOW * ALLOW_LEN + 8 + 8 + 8 }
-const _: () = assert!(coin_bytes_used() == 856 && global_bytes_used() == 626);
+/// fee refund: last_refund_slot 832, total_fee_refunded 840, fee_refunds 848;
+/// paired coins: quote_scale 856, quote_kind 864, quote_depth 865, reserved 866..872, fuels 872, total_fuel_quote 880,
+/// total_fuel_lamports 888, last_fuel_slot 896, fuel_ref_q64 904 (u128);
+/// the coin's signer: signer 920, signer_epoch 952 (u32), signer_gen 956 (u16), reserved 958..960, signer_set_slot 960,
+/// signer_funded_gen 968, signer_funded_total 976, last_signer_fund_slot 984, signer_fund_day 992 (u32), signer_funds
+/// 996 (u32), signer_fund_day_sum 1000 (the CoinSigner record, 920..1008); 1008 bytes used. Bytes 1008..1152 are
+/// reserved, zero, never read or written.
+/// Global: fee_refund_lamports at 618, the keeper rules 626..722, signer_epoch 722 (u32); 726 bytes used.
+/// coin_bytes_used: what Coin::load reads and Coin::store writes (0..920); the signer record follows it.
+pub const fn coin_bytes_used() -> usize { 8 + 5 + 9 * 32 + 8 + 8 + 32 + 12 * 8 + 4 + 8 + 8 + 4 * 16 + POLICY_LEN + 5 + 32 + 8 + WINDOW_N * 8 + 2 + 3 * 8 + 8 + 2 + 6 + 4 * 8 + 16 }
+pub const fn global_bytes_used() -> usize { 8 + 2 + 4 * 32 + 4 * 8 + MAX_QUOTES * QUOTE_LEN + MAX_ALLOW * ALLOW_LEN + 8 + 8 + 8 + crate::rules::RULES_LEN + 4 }
+const _: () = assert!(coin_bytes_used() == 920 && global_bytes_used() == 726);
+const _: () = assert!(COIN_SIGNER_OFFSET == coin_bytes_used() && COIN_SIGNER_OFFSET + COIN_SIGNER_LEN == 1008 && 1008 <= COIN_LEN);
+const _: () = assert!(32 + 4 + 2 + 2 + 4 * 8 + 4 + 4 + 8 == COIN_SIGNER_LEN);
 const _: () = assert!(coin_bytes_used() <= COIN_LEN);
 const _: () = assert!(global_bytes_used() <= GLOBAL_LEN);
 

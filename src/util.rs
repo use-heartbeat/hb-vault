@@ -144,6 +144,29 @@ pub fn create_ata_idempotent<'a>(payer: &AccountInfo<'a>, ata: &AccountInfo<'a>,
     invoke(&ix, &[payer.clone(), ata.clone(), owner.clone(), mint.clone(), system.clone(), token_program.clone(), ata_program.clone()])
 }
 
+/// ATA program `create_idempotent` with a PDA payer that signs by `seeds` (fuel: the vault pays its own wSOL account's
+/// rent and gets it back when the account is closed in the same instruction).
+pub fn create_ata_idempotent_signed<'a>(payer: &AccountInfo<'a>, ata: &AccountInfo<'a>, mint: &AccountInfo<'a>, system: &AccountInfo<'a>,
+    token_program: &AccountInfo<'a>, ata_program: &AccountInfo<'a>, seeds: &[&[u8]]) -> ProgramResult {
+    require!(*ata_program.key == ATA, HbError::WrongProgramId);
+    require!(*system.key == SYSTEM, HbError::WrongProgramId);
+    let ix = Instruction {
+        program_id: ATA,
+        accounts: vec![AccountMeta::new(*payer.key, true), AccountMeta::new(*ata.key, false), AccountMeta::new_readonly(*payer.key, false),
+            AccountMeta::new_readonly(*mint.key, false), AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(*token_program.key, false)],
+        data: vec![1],
+    };
+    invoke_signed(&ix, &[payer.clone(), ata.clone(), mint.clone(), system.clone(), token_program.clone(), ata_program.clone()], &[seeds])
+}
+
+/// Token `close_account` (instruction 9): every lamport of `account` (a native wSOL account: its wrapped balance
+/// too) to `destination`, signed by the owner `authority`.
+pub fn token_close<'a>(token_program: &AccountInfo<'a>, account: &AccountInfo<'a>, destination: &AccountInfo<'a>, authority: &AccountInfo<'a>, seeds: &[&[u8]]) -> ProgramResult {
+    let ix = Instruction { program_id: *token_program.key,
+        accounts: vec![AccountMeta::new(*account.key, false), AccountMeta::new(*destination.key, false), AccountMeta::new_readonly(*authority.key, true)], data: vec![9] };
+    invoke_signed(&ix, &[account.clone(), destination.clone(), authority.clone(), token_program.clone()], &[seeds])
+}
+
 /// Token `burn` (instruction 8) from `account`, signed by the vault.
 pub fn token_burn<'a>(token_program: &AccountInfo<'a>, account: &AccountInfo<'a>, mint: &AccountInfo<'a>, authority: &AccountInfo<'a>, amount: u64, seeds: &[&[u8]]) -> ProgramResult {
     let mut data = vec![8];
@@ -185,6 +208,12 @@ pub fn mul_div_wide(a: u128, b: u32, c: u32, round_up: bool) -> Option<u128> {
 pub fn price_q64(rq: u64, rb: u64) -> Result<u128, ProgramError> {
     require!(rb > 0, HbError::EmptyMarket);
     Ok(((rq as u128) << 64) / rb as u128)
+}
+
+/// floor(a x p / 2^64) for a Q64 price `p`, with a 256-bit intermediate; saturates at u128::MAX
+pub fn mul_q64(a: u128, p: u128) -> u128 {
+    let (hi, lo) = crate::rules::wide(a, p);
+    if hi >> 64 != 0 { u128::MAX } else { (hi << 64) | (lo >> 64) }
 }
 
 /// a * b / c in u128, refusing overflow

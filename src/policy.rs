@@ -1,5 +1,5 @@
-//! Layer-2 policy slot: in this version policy_check always returns Ok. `Coin.policy` (200 bytes) is reserved and
-//! zero-filled, so rules can be added by a later upgrade without an account migration.
+//! Layer-2 policy hook: in this version policy_check always returns Ok. The keeper rules (rules.rs) keep their state
+//! in the first 94 bytes of `Coin.policy`; the rest of the block stays reserved and zero.
 use crate::state::Coin;
 use solana_program::entrypoint::ProgramResult;
 
